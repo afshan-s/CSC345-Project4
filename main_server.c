@@ -115,6 +115,20 @@ void broadcast(int fromfd, const char *message)
     }
 }
 
+void disconnect_client(CLIENT* client){
+    char leave_message[BUFFER_SIZE];
+    pthread_mutex_lock(&clients_mutex); 
+
+    if(client->username[0] != '\0'){
+        snprintf(leave_message, sizeof(leave_message), "%s(%s) left the room!", client-> username, client-> ip_address); 
+        broadcast (client->clisockfd, leave_message); 
+    }
+
+    close(client->clisockfd); 
+    remove_client(client); 
+    print_clients(); 
+}
+
 void *handle_client(void *arg)
 {
     CLIENT *client = (CLIENT *)arg;
@@ -124,6 +138,7 @@ void *handle_client(void *arg)
     n = recv(client->clisockfd, client->username, sizeof(client->username) - 1, 0);
 
     if (n <= 0) {
+        disconnect_client(client); 
         return NULL;
     }
     client->username[n] = '\0';
@@ -155,7 +170,8 @@ void *handle_client(void *arg)
         broadcast(client->clisockfd, buffer);
         pthread_mutex_unlock(&clients_mutex);
     }
-
+    disconnect_client(client); 
+    
     return NULL;
 }
 
