@@ -115,3 +115,47 @@ void broadcast(int fromfd, const char *message)
     }
 }
 
+void *handle_client(void *arg)
+{
+    CLIENT *client = (CLIENT *)arg;
+    char buffer[BUFFER_SIZE];
+    int n;
+
+    n = recv(client->clisockfd, client->username, sizeof(client->username) - 1, 0);
+
+    if (n <= 0) {
+        return NULL;
+    }
+    client->username[n] = '\0';
+    client->username[strcspn(client->username, "\r\n")] = '\0';
+
+    pthread_mutex_lock(&clients_mutex);
+
+    char join_message[BUFFER_SIZE];
+
+    snprintf(join_message, sizeof(join_message), "%s (%s) joined the chat room!\n", client->username, client->ip_address);
+
+    broadcast(client->clisockfd, join_message);
+    print_clients();
+
+    pthread_mutex_unlock(&clients_mutex);
+
+    while (1) {
+        memset(buffer, 0, sizeof(buffer));
+
+        n = recv(client->clisockfd, buffer, sizeof(buffer) - 1, 0);
+
+        if (n <= 0 || buffer[0] == '\0') {
+            break;
+        }
+
+        buffer[n] = '\0';
+
+        pthread_mutex_lock(&clients_mutex);
+        broadcast(client->clisockfd, buffer);
+        pthread_mutex_unlock(&clients_mutex);
+    }
+
+    return NULL;
+}
+
