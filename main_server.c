@@ -62,5 +62,56 @@ void print_clients(void)
     fflush(stdout);
 }
 
+void remove_client(CLIENT *client)
+{
+    CLIENT *current = head;
+    CLIENT *previous = NULL;
 
+    while (current != NULL) {
+        if (current == client) {
+            if (previous == NULL) {
+                head = current->next;
+            } else {
+                previous->next = current->next;
+            }
+            
+            client_count--;
+            free(current);
+            break;
+        }
+
+        previous = current;
+        current = current->next;
+    }
+}
+
+int send_all(int sockfd, const char *message, int length)
+{
+    int total_sent = 0;
+
+    while (total_sent < length) {
+        int n = send(sockfd, message + total_sent, length - total_sent, MSG_NOSIGNAL);
+
+        if (n <= 0) {
+            return -1;
+        }
+
+        total_sent += n;
+    }
+
+    return 0;
+}
+
+void broadcast(int fromfd, const char *message)
+{
+    CLIENT *current = head;
+
+    while (current != NULL) {
+        if (current->clisockfd != fromfd) {
+            send_all(current->clisockfd, message, strlen(message));
+        }
+
+        current = current->next;
+    }
+}
 
