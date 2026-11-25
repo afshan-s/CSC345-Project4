@@ -1,0 +1,12 @@
+# Professor's sample files (reference only)
+starter_reference/
+
+# Compiled executables
+main_server
+main_client
+
+# Object files
+*.o
+
+# Temporary files
+*~
