@@ -180,5 +180,94 @@ void *handle_client(void *arg)
     return NULL;
 
 }
+int main(void)
+{
+    int sockfd; 
+    int status; 
+    int reuse =1; 
 
+    struct sockaddr_in serv_addr; 
+
+    sockfd = socket(AF_INET, SOCK_STREAM, 0); 
+    if(sockfd < 0){
+        perror("ERROR open socket"); 
+        return 1; 
+    }
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)); 
+
+    memset(&serv_addr, 0, sizeof(serv_addr)); 
+    serv_addr.sin_family = AF_INET; 
+    serv_addr.sin_addr.s_addr = INADDR_ANY; 
+    serv_addr.sin_port = htons(PORT_NUM); 
+
+    status = bind(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)); 
+    if(status < 0){
+        perror("Error on binding"); 
+        close(sockfd); 
+        return 1; 
+    }
+    status = listen(sockfd, MAX_CLIENTS); 
+    if(status < 0){
+        perror("Error on listen"); 
+        close(sockfd); 
+        return 1; 
+    }
+
+    printf("Chat server is running on port %d..\n", PORT_NUM); 
+    
+    while(1)
+    {
+        struct sockaddr_in cli_addr; 
+        socklen_t clen = sizeof(cli_addr);
+        int newsockfd; 
+        if(newsockfd < 0){
+            perror("ERROR on accept"); 
+            continue; 
+        }
+
+        CLIENT* new_client = malloc(sizeof(CLIENT)); 
+        if(new_client == NULL){
+            perror("ERROR allocating client"); 
+            close(newsockfd); 
+            continue; 
+        }
+
+        memset(new_client, 0, sizeof(CLIENT)); 
+        new_client->clisockfd = newsockfd; 
+        new_client-> color = -1; 
+
+        inet_ntop(AF_INET, &cli_addr.sin_addr, new_client->ip_address, sizeof(new_client->ip_address)); 
+        pthread_mutex_lock(&clients_mutex); 
+
+        if(client_count >= MAX_CLIENTS){
+            pthread_mutex_unlock(&clients_mutex); 
+            printf("Maximum number of clients reached. Connection rejected.\n"); 
+            close(newsockfd); 
+            free(new_client); 
+            continue; 
+        }
+        
+        add_client(new_client); 
+        print_clients(); 
+
+        pthread_mutex_unlock(&clients_mutex); 
+
+        pthread_t tid; 
+        if(pthread_create(&tid, NULL, handle_client, new_client) != 0){
+            perror("Error creating client thread"); 
+
+            pthread_mutex_lock(&clients_mutex); 
+            close(newsockfd); 
+            remove_client(new_client); 
+            print_clients(); 
+            pthread_mutex_unlock(&clients_mutex); 
+
+            continue; 
+        }
+        pthread_detach(tid);
+    }
+    close(sockfd); 
+    return 0; 
+
+}
 
