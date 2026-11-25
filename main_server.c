@@ -8,7 +8,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 
-#define PORT_NUM 1004
+#define PORT_NUM 5555
 #define MAX_CLIENTS 100
 #define BUFFER_SIZE 512
 
@@ -122,7 +122,9 @@ void disconnect_client(CLIENT* client)
     pthread_mutex_lock(&clients_mutex); 
 
     if(client->username[0] != '\0'){
-        snprintf(leave_message, sizeof(leave_message), "%s(%s) left the room!", client-> username, client-> ip_address); 
+        snprintf(leave_message, sizeof(leave_message), 
+                    "%s(%s) left the room!", 
+                    client->username, client->ip_address); 
        
         broadcast (client->clisockfd, leave_message); 
     }
@@ -220,6 +222,9 @@ int main(void)
         struct sockaddr_in cli_addr; 
         socklen_t clen = sizeof(cli_addr);
         int newsockfd; 
+
+        newsockfd = accept(sockfd, (struct sockaddr *)&cli_addr, &clen);
+
         if(newsockfd < 0){
             perror("ERROR on accept"); 
             continue; 
@@ -253,8 +258,11 @@ int main(void)
         pthread_mutex_unlock(&clients_mutex); 
 
         pthread_t tid; 
-        if(pthread_create(&tid, NULL, handle_client, new_client) != 0){
-            perror("Error creating client thread"); 
+        
+        int thread_status = pthread_create(&tid, NULL, handle_client, new_client);
+
+        if(thread_status != 0){
+            fprintf(stderr, "Error creating client thread: %s\n", strerror(thread_status));
 
             pthread_mutex_lock(&clients_mutex); 
             close(newsockfd); 
