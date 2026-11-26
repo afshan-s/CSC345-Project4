@@ -7,7 +7,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
-
+#include <time.h>
 
 #define PORT_NUM 5555
 #define MAX_CLIENTS 100
@@ -51,6 +51,31 @@ int receive_line(int sockfd, char *buffer, int size)
     return total_received;
 }
 
+int assign_color(void)
+{
+    int color;
+    int used;
+
+    do {
+        color = 16 + rand() % 216;
+        used = 0;
+
+        CLIENT *current = head;
+
+        while (current != NULL) {
+            if (current->color == color) {
+                used = 1;
+                break;
+            }
+
+            current = current->next;
+        }
+    } while (used);
+
+    return color;
+}
+
+
 void add_client(CLIENT *new_client)
 {
     new_client->next = NULL;
@@ -69,23 +94,30 @@ void add_client(CLIENT *new_client)
     client_count++;
 }
 
-void print_clients(void)
+void print_clients(const char *update)
 {
     CLIENT *current = head;
+    int position = 1;
 
-    printf("\n--- Connected Clients (%d) ---\n", client_count);
+    printf("\nConnected clients: %d\n", client_count);
+    printf("----------------------------------\n");
 
     while (current != NULL) {
         if (current->username[0] == '\0') {
-            printf("IP: %s (waiting for username)\n", current->ip_address);
+            printf("%02d | Waiting for username | %s\n",
+                    position, current->ip_address);
         } else {
-            printf("%s (%s)\n", current->username, current->ip_address);
+            printf("%02d | %-20s | %s\n",
+                    position, current->username, current->ip_address);
         }
 
+        position++;
         current = current->next;
     }
 
-    printf("-----------------------------------\n");
+    printf("----------------------------------\n");
+    printf("Last update: %s\n\n", update);
+
     fflush(stdout);
 }
 
@@ -150,15 +182,15 @@ void disconnect_client(CLIENT* client)
 
     if(client->username[0] != '\0'){
         snprintf(leave_message, sizeof(leave_message), 
-                    "%s (%s) left the room!\n", 
-                    client->username, client->ip_address); 
+                    "\033[38;5;%dm%s (%s) left the room!\033[0m\n",
+                    client->color, client->username, client->ip_address);
        
         broadcast (client->clisockfd, leave_message); 
     }
 
     close(client->clisockfd); 
     remove_client(client); 
-    print_clients(); 
+    print_clients("Client disconnected"); 
 
     pthread_mutex_unlock(&clients_mutex);
 }
@@ -167,9 +199,10 @@ void *handle_client(void *arg)
 {
     CLIENT *client = (CLIENT *)arg;
     char buffer[BUFFER_SIZE];
+    char username[50];
     int n;
 
-    n = receive_line(client->clisockfd, client->username, sizeof(client->username));
+    n = receive_line(client->clisockfd, username, sizeof(username));
 
     if (n <= 0) {
         disconnect_client(client); 
@@ -178,12 +211,16 @@ void *handle_client(void *arg)
 
     pthread_mutex_lock(&clients_mutex);
 
+    strcpy(client->username, username);
+
     char join_message[BUFFER_SIZE];
 
-    snprintf(join_message, sizeof(join_message), "%s (%s) joined the chat room!\n", client->username, client->ip_address);
+    snprintf(join_message, sizeof(join_message),
+                "\033[38;5;%dm%s (%s) joined the chat room!\033[0m\n",
+                client->color, client->username, client->ip_address);
 
-    broadcast(client->clisockfd, join_message);
-    print_clients();
+    broadcast(-1, join_message);
+    print_clients("Username received");
 
     pthread_mutex_unlock(&clients_mutex);
 
@@ -197,8 +234,8 @@ void *handle_client(void *arg)
         char chat_message[BUFFER_SIZE + 100];
 
         snprintf(chat_message, sizeof(chat_message), 
-                    "[%s (%s)] %s\n",
-                    client->username, client->ip_address, buffer);
+                    "\033[38;5;%dm[%s (%s)] %s\033[0m\n",
+                    client->color, client->username, client->ip_address, buffer);
 
         pthread_mutex_lock(&clients_mutex);
         broadcast(client->clisockfd, chat_message);
@@ -217,6 +254,8 @@ int main(void)
     int reuse =1; 
 
     struct sockaddr_in serv_addr; 
+
+    srand(time(NULL));
 
     sockfd = socket(AF_INET, SOCK_STREAM, 0); 
     if(sockfd < 0){
@@ -243,7 +282,7 @@ int main(void)
         return 1; 
     }
 
-    printf("Chat server is running on port %d..\n", PORT_NUM); 
+    printf("Chat server is running on port %d.\n\n", PORT_NUM); 
     
     while(1)
     {
@@ -280,8 +319,9 @@ int main(void)
             continue; 
         }
         
+        new_client->color = assign_color();
         add_client(new_client); 
-        print_clients(); 
+        print_clients("Client connected"); 
 
         pthread_mutex_unlock(&clients_mutex); 
 
@@ -295,7 +335,7 @@ int main(void)
             pthread_mutex_lock(&clients_mutex); 
             close(newsockfd); 
             remove_client(new_client); 
-            print_clients(); 
+            print_clients("Client disconnected"); 
             pthread_mutex_unlock(&clients_mutex); 
 
             continue; 

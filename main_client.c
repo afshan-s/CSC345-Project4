@@ -37,21 +37,37 @@ void *receive_messages(void *arg)
     return NULL;
 }
 
+int send_all(int sockfd, const char *message, int length)
+{
+    int total_sent = 0;
+
+    while (total_sent < length) {
+        int n = send(sockfd, message + total_sent, 
+                    length - total_sent, MSG_NOSIGNAL);
+
+        if (n <= 0) {
+            return -1;
+        }
+
+        total_sent += n;
+    }
+
+    return 0;
+}
+
+
 void *send_messages(void *arg)
 {
     ThreadArgs *args = (ThreadArgs *)arg;
     char buffer[BUFFER_SIZE];
-    int n;
 
     while (fgets(buffer, sizeof(buffer), stdin) != NULL) {
        
         if (buffer[0] == '\n') {
             break;
         }
-       
-        n = send(args->clisockfd, buffer, strlen(buffer), 0);
 
-        if (n < 0) {
+        if (send_all(args->clisockfd, buffer, strlen(buffer)) < 0) {
             perror("ERROR sending message");
             break;
         }
@@ -60,15 +76,11 @@ void *send_messages(void *arg)
     return NULL;
 }
 
-
-
-
-
 int main(int argc, char *argv[])
 {
     int sockfd;
     struct sockaddr_in serv_addr;
-    char username[USERNAME_SIZE];
+    char username[USERNAME_SIZE + 1];
 
     pthread_t receive_thread;
     pthread_t send_thread;
@@ -106,7 +118,7 @@ int main(int argc, char *argv[])
     printf("Type your user name: ");
     fflush(stdout);
 
-    if (fgets(username, sizeof(username), stdin) == NULL) {
+    if (fgets(username, USERNAME_SIZE, stdin) == NULL) {
         close(sockfd);
         return 1;
     }
@@ -119,18 +131,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (send(sockfd, username, strlen(username), 0) < 0) {
+    strcat(username, "\n");
+
+    if (send_all(sockfd, username, strlen(username)) < 0) {
         perror("ERROR sending username");
         close(sockfd);
         return 1;
     }
-
-    if (send(sockfd, "\n", 1, 0) < 0) {
-        perror("ERROR sending username");
-        close(sockfd);
-        return 1;
-    }
-
 
 
     args.clisockfd = sockfd;
