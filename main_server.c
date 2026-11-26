@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 
+
 #define PORT_NUM 5555
 #define MAX_CLIENTS 100
 #define BUFFER_SIZE 512
@@ -23,6 +24,32 @@ typedef struct _CLIENT {
 CLIENT *head = NULL;
 int client_count = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+int receive_line(int sockfd, char *buffer, int size)
+{
+    int total_received = 0;
+    char ch;
+
+    while (total_received < size - 1) {
+        int n = recv(sockfd, &ch, 1, 0);
+
+        if (n <= 0) {
+            return n;
+        }
+
+        if (ch == '\n') {
+            break;
+        }
+
+        if (ch != '\r') {
+            buffer[total_received] = ch;
+            total_received++;
+        }
+    }
+
+    buffer[total_received] = '\0';
+    return total_received;
+}
 
 void add_client(CLIENT *new_client)
 {
@@ -123,7 +150,7 @@ void disconnect_client(CLIENT* client)
 
     if(client->username[0] != '\0'){
         snprintf(leave_message, sizeof(leave_message), 
-                    "%s(%s) left the room!", 
+                    "%s (%s) left the room!\n", 
                     client->username, client->ip_address); 
        
         broadcast (client->clisockfd, leave_message); 
@@ -142,14 +169,12 @@ void *handle_client(void *arg)
     char buffer[BUFFER_SIZE];
     int n;
 
-    n = recv(client->clisockfd, client->username, sizeof(client->username) - 1, 0);
+    n = receive_line(client->clisockfd, client->username, sizeof(client->username));
 
     if (n <= 0) {
         disconnect_client(client); 
         return NULL;
     }
-    client->username[n] = '\0';
-    client->username[strcspn(client->username, "\r\n")] = '\0';
 
     pthread_mutex_lock(&clients_mutex);
 
@@ -163,20 +188,23 @@ void *handle_client(void *arg)
     pthread_mutex_unlock(&clients_mutex);
 
     while (1) {
-        memset(buffer, 0, sizeof(buffer));
+        n = receive_line(client->clisockfd, buffer, sizeof(buffer));
 
-        n = recv(client->clisockfd, buffer, sizeof(buffer) - 1, 0);
-
-        if (n <= 0 || buffer[0] == '\0') {
+        if (n <= 0) {
             break;
         }
 
-        buffer[n] = '\0';
+        char chat_message[BUFFER_SIZE + 100];
+
+        snprintf(chat_message, sizeof(chat_message), 
+                    "[%s (%s)] %s\n",
+                    client->username, client->ip_address, buffer);
 
         pthread_mutex_lock(&clients_mutex);
-        broadcast(client->clisockfd, buffer);
+        broadcast(client->clisockfd, chat_message);
         pthread_mutex_unlock(&clients_mutex);
     }
+
     disconnect_client(client); 
     
     return NULL;

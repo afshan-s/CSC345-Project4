@@ -1,5 +1,6 @@
 all:
 	gcc -o main_server main_server.c -pthread
+	gcc -o main_client main_client.c -pthread
 
 clean:
-	rm main_server
+	rm main_server main_client

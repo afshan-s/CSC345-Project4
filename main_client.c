@@ -16,11 +16,64 @@ typedef struct _ThreadArgs {
     int clisockfd;
 } ThreadArgs;
 
+void *receive_messages(void *arg)
+{
+    ThreadArgs *args = (ThreadArgs *)arg;
+    char buffer[BUFFER_SIZE];
+    int n;
+
+    while (1) {
+        n = recv(args->clisockfd, buffer, sizeof(buffer) - 1, 0);
+
+        if (n <= 0) {
+            break;
+        }
+
+        buffer[n] = '\0';
+        printf("%s", buffer);
+        fflush(stdout);
+    }
+
+    return NULL;
+}
+
+void *send_messages(void *arg)
+{
+    ThreadArgs *args = (ThreadArgs *)arg;
+    char buffer[BUFFER_SIZE];
+    int n;
+
+    while (fgets(buffer, sizeof(buffer), stdin) != NULL) {
+       
+        if (buffer[0] == '\n') {
+            break;
+        }
+       
+        n = send(args->clisockfd, buffer, strlen(buffer), 0);
+
+        if (n < 0) {
+            perror("ERROR sending message");
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+
+
+
+
 int main(int argc, char *argv[])
 {
     int sockfd;
     struct sockaddr_in serv_addr;
     char username[USERNAME_SIZE];
+
+    pthread_t receive_thread;
+    pthread_t send_thread;
+    ThreadArgs args;
+    int thread_status;
 
     if (argc != 2) {
         fprintf(stderr, "Usage: %s IP-address-of-server\n", argv[0]);
@@ -45,7 +98,7 @@ int main(int argc, char *argv[])
     }
 
     if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
-        perror("ERROR) connecting to server");
+        perror("ERROR connecting to server");
         close(sockfd);
         return 1;
     }
@@ -72,9 +125,39 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (send(sockfd, "\n", 1, 0) < 0) {
+        perror("ERROR sending username");
+        close(sockfd);
+        return 1;
+    }
 
 
+
+    args.clisockfd = sockfd;
+
+    thread_status = pthread_create(&receive_thread, NULL, receive_messages, &args);
+
+    if (thread_status != 0) {
+        fprintf(stderr, "ERROR creating receive thread: %s\n", strerror(thread_status));
+        close(sockfd);
+        return 1;
+    }
+
+    thread_status = pthread_create(&send_thread, NULL, send_messages, &args);
+
+    if (thread_status != 0) {
+        fprintf(stderr, "ERROR creating send thread: %s\n", strerror(thread_status));
+        close(sockfd);
+        pthread_cancel(receive_thread);
+        pthread_join(receive_thread, NULL);
+        return 1;
+    }
+
+    pthread_join(send_thread, NULL);
+    shutdown(sockfd, SHUT_WR);
+    pthread_join(receive_thread, NULL);
 
     close(sockfd);
     return 0;
+
 }
