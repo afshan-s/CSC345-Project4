@@ -13,20 +13,23 @@
 #define MAX_CLIENTS 100
 #define BUFFER_SIZE 512
 
+/* store information for each connected client */
 typedef struct _CLIENT {
     int clisockfd;
     char username[50];
-    char ip_address [INET_ADDRSTRLEN];
+    char ip_address[INET_ADDRSTRLEN];
     int color;
     struct _CLIENT *next;
 } CLIENT;
 
+/* keep track of connected clients + recent room activity */
 CLIENT *head = NULL;
 int client_count = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 char recent_activity[3][BUFFER_SIZE];
 int activity_count = 0;
 
+/* read input from a client one line at a time */
 int receive_line(int sockfd, char *buffer, int size)
 {
     int total_received = 0;
@@ -53,6 +56,7 @@ int receive_line(int sockfd, char *buffer, int size)
     return total_received;
 }
 
+/* give each connected client a color that's not already being used */
 int assign_color(void)
 {
     int color;
@@ -77,7 +81,7 @@ int assign_color(void)
     return color;
 }
 
-
+/* add a new client to the end of the connected client list */
 void add_client(CLIENT *new_client)
 {
     new_client->next = NULL;
@@ -96,6 +100,7 @@ void add_client(CLIENT *new_client)
     client_count++;
 }
 
+/* save the latest three join and leave events */
 void add_activity(const char *message)
 {
     if (activity_count < 3) {
@@ -108,6 +113,7 @@ void add_activity(const char *message)
     }
 }
 
+/* display the recent activity in the server terminal */
 void print_activity(void)
 {
     printf("\nRECENT ACTIVITY\n");
@@ -123,6 +129,7 @@ void print_activity(void)
     fflush(stdout);
 }
 
+/* show the current clients + their usernames + IP addresses */
 void print_clients(void)
 {
     CLIENT *current = head;
@@ -151,6 +158,7 @@ void print_clients(void)
     print_activity();
 }
 
+/* remove a disconnected client from the list */
 void remove_client(CLIENT *client)
 {
     CLIENT *current = head;
@@ -174,6 +182,7 @@ void remove_client(CLIENT *client)
     }
 }
 
+/* keep sending until the entire message has been sent */
 int send_all(int sockfd, const char *message, int length)
 {
     int total_sent = 0;
@@ -191,6 +200,7 @@ int send_all(int sockfd, const char *message, int length)
     return 0;
 }
 
+/* send a message to everyone except the client who sent it */
 void broadcast(int fromfd, const char *message)
 {
     CLIENT *current = head;
@@ -204,7 +214,8 @@ void broadcast(int fromfd, const char *message)
     }
 }
 
-void disconnect_client(CLIENT* client)
+/* handle a client leaving + notify the remaining clients */
+void disconnect_client(CLIENT *client)
 {
     char leave_message[BUFFER_SIZE];
 
@@ -231,6 +242,7 @@ void disconnect_client(CLIENT* client)
     pthread_mutex_unlock(&clients_mutex);
 }
 
+/* handle username setup + messages for an individual client */
 void *handle_client(void *arg)
 {
     CLIENT *client = (CLIENT *)arg;
@@ -247,6 +259,7 @@ void *handle_client(void *arg)
 
     pthread_mutex_lock(&clients_mutex);
 
+    /* save the username entered by the client */
     strcpy(client->username, username);
 
     char join_message[BUFFER_SIZE];
@@ -267,6 +280,7 @@ void *handle_client(void *arg)
 
     pthread_mutex_unlock(&clients_mutex);
 
+    /* keep receiving + broadcasting messages until the client disconnects */
     while (1) {
         n = receive_line(client->clisockfd, buffer, sizeof(buffer));
 
@@ -290,16 +304,19 @@ void *handle_client(void *arg)
     return NULL;
 
 }
+
+/* set up the server + accept incoming client connections */
 int main(void)
 {
     int sockfd; 
     int status; 
-    int reuse =1; 
+    int reuse = 1; 
 
     struct sockaddr_in serv_addr; 
 
     srand(time(NULL));
 
+    /* create the server socket + prepare it for incoming connections */
     sockfd = socket(AF_INET, SOCK_STREAM, 0); 
     if(sockfd < 0){
         perror("ERROR open socket"); 
@@ -334,6 +351,7 @@ int main(void)
         socklen_t clen = sizeof(cli_addr);
         int newsockfd; 
 
+        /* wait for a new client to connect */
         newsockfd = accept(sockfd, (struct sockaddr *)&cli_addr, &clen);
 
         if(newsockfd < 0){
@@ -362,7 +380,7 @@ int main(void)
             free(new_client); 
             continue; 
         }
-        
+        /* assign a color + add the new client to the list */
         new_client->color = assign_color();
         add_client(new_client); 
         print_clients(); 
@@ -371,6 +389,7 @@ int main(void)
 
         pthread_t tid; 
         
+        /* give each connected client its own thread */
         int thread_status = pthread_create(&tid, NULL, handle_client, new_client);
 
         if(thread_status != 0){
