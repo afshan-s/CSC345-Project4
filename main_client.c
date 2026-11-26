@@ -12,10 +12,12 @@
 #define BUFFER_SIZE 512
 #define USERNAME_SIZE 50
 
+/* store the socket used by the client threads */
 typedef struct _ThreadArgs {
     int clisockfd;
 } ThreadArgs;
 
+/* recieve + display messages from server */
 void *receive_messages(void *arg)
 {
     ThreadArgs *args = (ThreadArgs *)arg;
@@ -37,6 +39,7 @@ void *receive_messages(void *arg)
     return NULL;
 }
 
+/* keep sending until the entire message has been sent */
 int send_all(int sockfd, const char *message, int length)
 {
     int total_sent = 0;
@@ -55,14 +58,14 @@ int send_all(int sockfd, const char *message, int length)
     return 0;
 }
 
-
+/* read messages from user + send them to the server */
 void *send_messages(void *arg)
 {
     ThreadArgs *args = (ThreadArgs *)arg;
     char buffer[BUFFER_SIZE];
 
     while (fgets(buffer, sizeof(buffer), stdin) != NULL) {
-       
+        /* an empty message means the client wants to leave*/
         if (buffer[0] == '\n') {
             break;
         }
@@ -76,6 +79,7 @@ void *send_messages(void *arg)
     return NULL;
 }
 
+/* connect to the server + setup the client */
 int main(int argc, char *argv[])
 {
     int sockfd;
@@ -115,6 +119,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    /* ask user for a username + send it to the server */
     printf("Type your user name: ");
     fflush(stdout);
 
@@ -139,7 +144,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-
+    /* start seperate threads fr sending + recieving messages */
     args.clisockfd = sockfd;
 
     thread_status = pthread_create(&receive_thread, NULL, receive_messages, &args);
