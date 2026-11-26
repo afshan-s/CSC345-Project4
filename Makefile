@@ -3,4 +3,4 @@ all:
 	gcc -o main_client main_client.c -pthread
 
 clean:
-	rm main_server main_client
+	rm -f main_server main_client
