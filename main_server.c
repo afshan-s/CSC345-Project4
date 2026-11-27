@@ -19,11 +19,20 @@ typedef struct _CLIENT {
     char username[50];
     char ip_address[INET_ADDRSTRLEN];
     int color;
+    int room_number;
     struct _CLIENT *next;
 } CLIENT;
 
+/* store information about each active chat room */
+typedef struct _ROOM {
+    int room_number;
+    struct _ROOM *next;
+} ROOM;
+
 /* keep track of connected clients + recent room activity */
 CLIENT *head = NULL;
+ROOM *room_head = NULL;
+int next_room_number = 1;
 int client_count = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 char recent_activity[3][BUFFER_SIZE];
