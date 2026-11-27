@@ -38,6 +38,79 @@ pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 char recent_activity[3][BUFFER_SIZE];
 int activity_count = 0;
 
+/* find a room using its room number*/
+ROOM *find_room(int room_number){
+    ROOM *current = room_head; 
+
+    while(current != NULL){
+        if(current->room_number ==room_number){
+            return current; 
+        }
+
+        current = current->next; 
+    }
+
+    return NULL; 
+}
+
+/* create a new room + assign it a unique number*/
+int create_room(void)
+{
+    ROOM *new_room = malloc(sizeof(ROOM)); 
+
+    if(new_room == NULL){
+        return -1; 
+    }
+
+    new_room->room_number = next_room_number; 
+    new_room->next = room_head; 
+    room_head = new_room; 
+
+    return new_room->room_number; 
+}
+
+/* check whether a room still has connected clients*/
+int room_has_clients(int room_number){
+    CLIENT *current = head; 
+
+    while(current != NULL){
+        if(current->room_number == room_number){
+            return 1; 
+        }
+
+        current = current->next; 
+    }
+    
+    return 0; 
+}
+
+/* remove a room when the last client disconnects*/
+void remove_room_if_empty(int room_number)
+{
+    if(room_has_clients(room_number)) {
+        return; 
+    }
+
+    ROOM *current = room_head; 
+    ROOM *previous = NULL; 
+
+    while(current != NULL) {
+        if(current->room_number == room_number) {
+            if(previous == NULL){
+                room_head = current->next;
+            } else {
+                previous->next = current->next; 
+        }
+
+        free(current); 
+        break; 
+    }
+
+    previous = current; 
+    current = current->next; 
+    }
+}
+
 /* read input from a client one line at a time */
 int receive_line(int sockfd, char *buffer, int size)
 {
