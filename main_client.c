@@ -116,14 +116,15 @@ int main(int argc, char *argv[])
     char room_request[50];
     char response[BUFFER_SIZE];
     int room_number;
+    int is_new_room = 0;
 
     pthread_t receive_thread;
     pthread_t send_thread;
     ThreadArgs args;
     int thread_status;
 
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s IP-address-of-server room-number-or-new\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        printf("Usage: %s IP-address-of-server [room-number-or-new]\n", argv[0]);
         return 1;
     }
 
@@ -151,18 +152,24 @@ int main(int argc, char *argv[])
     }
 
     /* send the requested room to the server */
-    if(strcmp(argv[2], "new") != 0) {
-        char *endptr; 
-        long requested_room = strtol(argv[2], &endptr, 10); 
-
-        if(endptr == argv[2] || *endptr != '\0' || requested_room <= 0 || requested_room > 2147483647L) {
-            fprintf(stderr, "Invalid room number.\n"); 
-            close(sockfd); 
-            return 1; 
-        }
+    if(argc == 2) {
+        snprintf(room_request, sizeof(room_request), "list\n");
     }
+    else {
+        if (strcmp(argv[2], "new") != 0) {
+            char *endptr;
+            long requested_room = strtol(argv[2], &endptr, 10);
 
-    snprintf(room_request, sizeof(room_request), "%s\n", argv[2]); 
+            if (endptr == argv[2] || *endptr != '\0' ||
+                requested_room <= 0 || requested_room > 2147483647L) {
+                    fprintf(stderr, "Invalid room number.\n");
+                    close(sockfd);
+                    return 1;
+                }
+            }
+
+        snprintf(room_request, sizeof(room_request), "%s\n", argv[2]); 
+    }
 
     if(send_all(sockfd, room_request, strlen(room_request)) < 0) {
         perror("ERROR sending room request"); 
@@ -170,13 +177,67 @@ int main(int argc, char *argv[])
         return 1; 
     }
 
-    /* recieve the server's room confirmation */
+    /* receive the server's room confirmation */
     int n = receive_line(sockfd, response, sizeof(response)); 
 
     if(n <= 0) {
-        fprintf(stderr, "ERROR recieving room confirmation.\n"); 
+        fprintf(stderr, "ERROR recieving room response.\n"); 
         close(sockfd); 
         return 1; 
+    }
+
+    /* display available rooms when using the CP3 command */
+    if (strcmp(response, "LIST") == 0) {
+        printf("Server says following options are available:\n");
+
+        while (1) {
+            n = receive_line(sockfd, response, sizeof(response));
+
+            if (n <= 0) {
+                fprintf(stderr, "ERROR receiving room list.\n");
+                close(sockfd);
+                return 1;
+            }
+
+            if (strcmp(response, "END") == 0) {
+                break;
+            }
+
+            printf("%s\n", response);
+        }
+
+        printf("Choose the room number or type [new] to create a new room: ");
+        fflush(stdout);
+
+        if (fgets(room_request, sizeof(room_request), stdin) == NULL) {
+            close(sockfd);
+            return 1;
+        }
+
+        room_request[strcspn(room_request, "\r\n")] = '\0';
+
+        if (strcmp(room_request, "new") == 0) {
+            is_new_room = 1;
+        }
+
+        strcat(room_request, "\n");
+
+        if (send_all(sockfd, room_request, strlen(room_request)) < 0) {
+            perror("ERROR sending room selection");
+            close(sockfd);
+            return 1;
+        }
+
+        n = receive_line(sockfd, response, sizeof(response));
+
+        if (n <= 0) {
+            fprintf(stderr, "ERROR receiving room confirmation.\n");
+            close(sockfd);
+            return 1;
+        }
+    }
+    else if (argc == 3 && strcmp(argv[2], "new") == 0) {
+        is_new_room = 1;
     }
 
     if(strncmp(response, "OK ", 3) != 0) {
@@ -193,7 +254,7 @@ int main(int argc, char *argv[])
     }
 
     /* display the assigned room number when creating a new room */
-    if(strcmp(argv[2], "new") == 0) {
+    if(is_new_room) {
         printf("Connected to %s with new room number %03d\n", argv[1], room_number); 
     }
 

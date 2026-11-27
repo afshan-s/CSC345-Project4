@@ -84,6 +84,25 @@ int room_has_clients(int room_number){
     return 0; 
 }
 
+/* count the clients currently in a room */
+int count_room_clients(int room_number)
+{
+    int count = 0;
+    CLIENT *current = head;
+
+    while (current != NULL) {
+        if (current->room_number == room_number) {
+            count++;
+        }
+
+        current = current->next;
+    }
+
+    return count;
+}
+
+
+
 /* remove a room when the last client disconnects*/
 void remove_room_if_empty(int room_number)
 {
@@ -351,7 +370,7 @@ void *handle_client(void *arg)
 
     pthread_mutex_lock(&clients_mutex);
 
-    /* check the client limit before creating or joining a room*/
+    /* check the client limit */
     if (client_count >= MAX_CLIENTS) {
         pthread_mutex_unlock(&clients_mutex);
 
@@ -362,20 +381,80 @@ void *handle_client(void *arg)
         return NULL;
     }
 
-    /* create a new room or find the requested existing room */
-
-    if (strcmp(room_request, "new") == 0) {
+    /* automatically create a room if none exist */
+    if (strcmp(room_request, "list") == 0 && room_head == NULL) {
         room_number = create_room();
-    } else {
+    }
+    else if (strcmp(room_request, "list") == 0) {
+        char room_list[BUFFER_SIZE * MAX_CLIENTS] = "LIST\n";
+        char room_entry[100];
+        ROOM *current_room = room_head;
+
+        while (current_room != NULL) {
+            snprintf(room_entry, sizeof(room_entry),
+                    "Room %d: %d people\n",
+                     current_room->room_number,
+                     count_room_clients(current_room->room_number));
+
+            if (strlen(room_list) + strlen(room_entry) + 5 >= sizeof(room_list)) {
+                break;
+            }
+
+            strcat(room_list, room_entry);
+            current_room = current_room->next;
+        }
+
+        strcat(room_list, "END\n");
+
+        pthread_mutex_unlock(&clients_mutex);
+
+        if (send_all(client->clisockfd, room_list, strlen(room_list)) < 0) {
+            close(client->clisockfd);
+            free(client);
+            return NULL;
+        }
+
+        /* receive the selected room */
+        n = receive_line(client->clisockfd, room_request, sizeof(room_request));
+
+        if (n <= 0) {
+            close(client->clisockfd);
+            free(client);
+            return NULL;
+        }
+
+        pthread_mutex_lock(&clients_mutex);
+
+        if (strcmp(room_request, "new") == 0) {
+            room_number = create_room();
+        }
+        else {
+            char *endptr;
+            long requested_room = strtol(room_request, &endptr, 10);
+
+            if (endptr == room_request || *endptr != '\0' ||
+                requested_room <= 0 || requested_room > 2147483647L ||
+                find_room((int)requested_room) == NULL) {
+                room_number = -1;
+            }
+            else {
+                room_number = (int)requested_room;
+            }
+        }
+    }
+    else if (strcmp(room_request, "new") == 0) {
+        room_number = create_room();
+    }
+    else {
         char *endptr;
         long requested_room = strtol(room_request, &endptr, 10);
 
         if (endptr == room_request || *endptr != '\0' ||
-            requested_room <= 0 || requested_room > 2147483647L) {
+            requested_room <= 0 || requested_room > 2147483647L ||
+            find_room((int)requested_room) == NULL) {
             room_number = -1;
-        } else if (find_room((int)requested_room) == NULL) {
-            room_number = -1;
-        } else {
+        } 
+        else {
             room_number = (int)requested_room;
         }
     }
