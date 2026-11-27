@@ -150,6 +150,51 @@ int main(int argc, char *argv[])
         return 1;
     }
     
+    /* send the requested room to the server */
+    if(strcmp(argv[2], "new") != 0) {
+        char *endptr; 
+        long requested_room = strtol(argv[2], &endptr, 10); 
+
+        if(endptr == argv[2] || *endptr != '\0' || requested_room <= 0 || requested_room > 2147483647L) {
+            fprintf(stderr, "Invalid room number.\n"); 
+            close(sockfd); 
+            return 1; 
+        }
+    }
+
+    snprintf(room_request, sizeof(room_request), "%s\n", argv[2]); 
+
+    if(send_all(sockfd, room_request, strlen(room_request)) < 0) {
+        perror("ERROR sending room request"); 
+        close(sockfd); 
+        return 1; 
+    }
+
+    /* recieve the server's room confirmation */
+    int n = receive_line(sockfd, response, sizeof(response)); 
+
+    if(n <= 0) {
+        fprintf(stderr, "ERROR recieving room confirmation.\n"); 
+        close(sockfd); 
+        return 1; 
+    }
+
+    if(strncmp(response, "OK", 3) != 0) {
+        fprintf(stderr, "%s\n", response); 
+        close(sockfd); 
+        return 1;
+    }
+
+    if(sscanf(response, "OK %d", &room_number) != 1) {
+        fprintf(stderr, "ERROR invalid room confirmation.\n"); 
+        close(sockfd); 
+        return 1 ; 
+    }
+
+    /* display the assigned room number when creating a new room */
+    if(strcmp(argv[2], "new") == 0) {
+        printf("Connected to %s with new room number %03d\n", argv[1], room_number); 
+    }
 
     /* ask user for a username + send it to the server */
     printf("Type your user name: ");
