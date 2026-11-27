@@ -58,6 +58,34 @@ int send_all(int sockfd, const char *message, int length)
     return 0;
 }
 
+/* read a response from the server one line at a time */
+int receive_line(int sockfd, char *buffer, int size)
+{
+    int total_received = 0;
+    char ch;
+
+    while (1) {
+        int n = recv(sockfd, &ch, 1, 0);
+
+        if (n <= 0) {
+            return n;
+        }
+
+        if (ch == '\n') {
+            break;
+        }
+
+        if (ch != '\r' && total_received < size - 1) {
+            buffer[total_received] = ch;
+            total_received++;
+        }
+    }
+
+    buffer[total_received] = '\0';
+    return total_received;
+}
+
+
 /* read messages from user + send them to the server */
 void *send_messages(void *arg)
 {
@@ -85,6 +113,9 @@ int main(int argc, char *argv[])
     int sockfd;
     struct sockaddr_in serv_addr;
     char username[USERNAME_SIZE + 1];
+    char room_request[50];
+    char response[BUFFER_SIZE];
+    int room_number;
 
     pthread_t receive_thread;
     pthread_t send_thread;
@@ -92,7 +123,7 @@ int main(int argc, char *argv[])
     int thread_status;
 
     if (argc != 2) {
-        fprintf(stderr, "Usage: %s IP-address-of-server\n", argv[0]);
+        fprintf(stderr, "Usage: %s IP-address-of-server room-number-or-new\n", argv[0]);
         return 1;
     }
 
@@ -118,6 +149,7 @@ int main(int argc, char *argv[])
         close(sockfd);
         return 1;
     }
+    
 
     /* ask user for a username + send it to the server */
     printf("Type your user name: ");

@@ -62,7 +62,7 @@ int create_room(void)
         return -1; 
     }
 
-    new_room->room_number = next_room_number; 
+    new_room->room_number = next_room_number++; 
     new_room->next = room_head; 
     room_head = new_room; 
 
@@ -138,8 +138,8 @@ int receive_line(int sockfd, char *buffer, int size)
     return total_received;
 }
 
-/* give each connected client a color that's not already being used */
-int assign_color(void)
+/* give each client a color that's not already being used in its room */
+int assign_color(int room_number)
 {
     int color;
     int used;
@@ -151,7 +151,8 @@ int assign_color(void)
         CLIENT *current = head;
 
         while (current != NULL) {
-            if (current->color == color) {
+            if (current->room_number == room_number &&
+                current->color == color) {
                 used = 1;
                 break;
             }
@@ -282,13 +283,14 @@ int send_all(int sockfd, const char *message, int length)
     return 0;
 }
 
-/* send a message to everyone except the client who sent it */
-void broadcast(int fromfd, const char *message)
+/* send a message to everyone else in the same room */
+void broadcast(int fromfd, int room_number, const char *message)
 {
     CLIENT *current = head;
 
     while (current != NULL) {
-        if (current->clisockfd != fromfd) {
+        if (current->clisockfd != fromfd &&
+            current->room_number == room_number) {
             send_all(current->clisockfd, message, strlen(message));
         }
 
@@ -300,6 +302,8 @@ void broadcast(int fromfd, const char *message)
 void disconnect_client(CLIENT *client)
 {
     char leave_message[BUFFER_SIZE];
+
+    int room_number = client->room_number;
 
     pthread_mutex_lock(&clients_mutex); 
 
@@ -314,11 +318,12 @@ void disconnect_client(CLIENT *client)
                     client->username, client->ip_address);
 
         add_activity(activity_message);
-        broadcast(client->clisockfd, leave_message);
+        broadcast(client->clisockfd, room_number, leave_message);
     }
 
     close(client->clisockfd);
     remove_client(client);
+    remove_room_if_empty(room_number);
     print_clients();
 
     pthread_mutex_unlock(&clients_mutex);
@@ -329,17 +334,77 @@ void *handle_client(void *arg)
 {
     CLIENT *client = (CLIENT *)arg;
     char buffer[BUFFER_SIZE];
+    char room_request[50];
     char username[50];
+    char response[BUFFER_SIZE];
     int n;
+    int room_number;
 
-    n = receive_line(client->clisockfd, username, sizeof(username));
+    /* receive the requested room */
+    n = receive_line(client->clisockfd, room_request, sizeof(room_request));
 
     if (n <= 0) {
-        disconnect_client(client); 
+        close(client->clisockfd);
+        free(client);
         return NULL;
     }
 
     pthread_mutex_lock(&clients_mutex);
+
+    if (strcmp(room_request, "new") == 0) {
+        room_number = create_room();
+    } else {
+        char *endptr;
+        long requested_room = strtol(room_request, &endptr, 10);
+
+        if (endptr == room_request || *endptr != '\0' ||
+            requested_room <= 0 || requested_room > 2147483647L) {
+            room_number = -1;
+        } else if (find_room((int)requested_room) == NULL) {
+            room_number = -1;
+        } else {
+            room_number = (int)requested_room;
+        }
+    }
+
+    if (room_number < 0) {
+        pthread_mutex_unlock(&clients_mutex);
+
+        send_all(client->clisockfd, "ERROR Invalid room request.\n", 28);
+        close(client->clisockfd);
+        free(client);
+        return NULL;
+    }  
+
+    if (client_count >= MAX_CLIENTS) {
+        pthread_mutex_unlock(&clients_mutex);
+
+        send_all(client->clisockfd, "ERROR Maximum number of clients reached.\n", 41);
+        close(client->clisockfd);
+        free(client);
+        return NULL;
+    }
+
+    client->room_number = room_number;
+    client->color = assign_color(room_number);
+    add_client(client);
+    print_clients();
+
+    pthread_mutex_unlock(&clients_mutex);
+
+    /* confirm the room connection */
+    snprintf(response, sizeof(response), "OK %03d\n", room_number);
+    send_all(client->clisockfd, response, strlen(response));
+
+    /* receive the username */
+    n = receive_line(client->clisockfd, username, sizeof(username));
+
+    if (n <= 0) {
+        disconnect_client(client);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&clients_mutex); 
 
     /* save the username entered by the client */
     strcpy(client->username, username);
@@ -350,9 +415,10 @@ void *handle_client(void *arg)
                 "\033[38;5;%dm%s (%s) joined the chat room!\033[0m\n",
                 client->color, client->username, client->ip_address);
 
-    broadcast(-1, join_message);
+    broadcast(-1,room_number, join_message);
 
     char activity_message[BUFFER_SIZE];
+
     snprintf(activity_message, sizeof(activity_message),
                 "[+] %s (%s) joined the chat room!",
                 client->username, client->ip_address);
@@ -377,7 +443,7 @@ void *handle_client(void *arg)
                     client->color, client->username, client->ip_address, buffer);
 
         pthread_mutex_lock(&clients_mutex);
-        broadcast(client->clisockfd, chat_message);
+        broadcast(client->clisockfd, room_number, chat_message);
         pthread_mutex_unlock(&clients_mutex);
     }
 
@@ -400,10 +466,12 @@ int main(void)
 
     /* create the server socket + prepare it for incoming connections */
     sockfd = socket(AF_INET, SOCK_STREAM, 0); 
+
     if(sockfd < 0){
         perror("ERROR open socket"); 
         return 1; 
     }
+
     setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)); 
 
     memset(&serv_addr, 0, sizeof(serv_addr)); 
@@ -412,12 +480,15 @@ int main(void)
     serv_addr.sin_port = htons(PORT_NUM); 
 
     status = bind(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)); 
+
     if(status < 0){
         perror("Error on binding"); 
         close(sockfd); 
         return 1; 
     }
+
     status = listen(sockfd, MAX_CLIENTS); 
+
     if(status < 0){
         perror("Error on listen"); 
         close(sockfd); 
@@ -427,8 +498,7 @@ int main(void)
     printf("CHAT SERVER\n");
     printf("PORT %d\n", PORT_NUM); 
     
-    while(1)
-    {
+    while(1) {
         struct sockaddr_in cli_addr; 
         socklen_t clen = sizeof(cli_addr);
         int newsockfd; 
@@ -442,6 +512,7 @@ int main(void)
         }
 
         CLIENT* new_client = malloc(sizeof(CLIENT)); 
+
         if(new_client == NULL){
             perror("ERROR allocating client"); 
             close(newsockfd); 
@@ -450,45 +521,28 @@ int main(void)
 
         memset(new_client, 0, sizeof(CLIENT)); 
         new_client->clisockfd = newsockfd; 
-        new_client-> color = -1; 
+        new_client->color = -1; 
 
-        inet_ntop(AF_INET, &cli_addr.sin_addr, new_client->ip_address, sizeof(new_client->ip_address)); 
-        pthread_mutex_lock(&clients_mutex); 
-
-        if(client_count >= MAX_CLIENTS){
-            pthread_mutex_unlock(&clients_mutex); 
-            printf("Maximum number of clients reached. Connection rejected.\n"); 
-            close(newsockfd); 
-            free(new_client); 
-            continue; 
-        }
-        /* assign a color + add the new client to the list */
-        new_client->color = assign_color();
-        add_client(new_client); 
-        print_clients(); 
-
-        pthread_mutex_unlock(&clients_mutex); 
-
-        pthread_t tid; 
+        inet_ntop(AF_INET, &cli_addr.sin_addr, 
+                    new_client->ip_address, sizeof(new_client->ip_address)); 
         
+        pthread_t tid;
+
         /* give each connected client its own thread */
         int thread_status = pthread_create(&tid, NULL, handle_client, new_client);
 
-        if(thread_status != 0){
-            fprintf(stderr, "Error creating client thread: %s\n", strerror(thread_status));
+        if (thread_status != 0) {
+            fprintf(stderr, "Error creating client thread: %s\n",
+                    strerror(thread_status));
 
-            pthread_mutex_lock(&clients_mutex); 
-            close(newsockfd); 
-            remove_client(new_client); 
-            print_clients(); 
-            pthread_mutex_unlock(&clients_mutex); 
+                close(newsockfd);
+                free(new_client);
+                continue;
+            }
 
-            continue; 
-        }
         pthread_detach(tid);
     }
-    close(sockfd); 
-    return 0; 
 
-}
-
+    close(sockfd);
+    return 0;
+}    
