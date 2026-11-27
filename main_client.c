@@ -122,7 +122,7 @@ int main(int argc, char *argv[])
     ThreadArgs args;
     int thread_status;
 
-    if (argc != 2) {
+    if (argc != 3) {
         fprintf(stderr, "Usage: %s IP-address-of-server room-number-or-new\n", argv[0]);
         return 1;
     }
@@ -149,7 +149,7 @@ int main(int argc, char *argv[])
         close(sockfd);
         return 1;
     }
-    
+
     /* send the requested room to the server */
     if(strcmp(argv[2], "new") != 0) {
         char *endptr; 
@@ -179,13 +179,14 @@ int main(int argc, char *argv[])
         return 1; 
     }
 
-    if(strncmp(response, "OK", 3) != 0) {
+    if(strncmp(response, "OK ", 3) != 0) {
         fprintf(stderr, "%s\n", response); 
         close(sockfd); 
         return 1;
     }
 
-    if(sscanf(response, "OK %d", &room_number) != 1) {
+    if(sscanf(response, "OK %d", &room_number) != 1 ||
+        room_number <= 0) {
         fprintf(stderr, "ERROR invalid room confirmation.\n"); 
         close(sockfd); 
         return 1 ; 
@@ -203,6 +204,11 @@ int main(int argc, char *argv[])
     if (fgets(username, USERNAME_SIZE, stdin) == NULL) {
         close(sockfd);
         return 1;
+    }
+
+    if (strchr(username, '\n') == NULL) {
+        int ch;
+        while ((ch = getchar()) != '\n' && ch != EOF);
     }
 
     username[strcspn(username, "\r\n")] = '\0';

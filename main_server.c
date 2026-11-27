@@ -351,6 +351,19 @@ void *handle_client(void *arg)
 
     pthread_mutex_lock(&clients_mutex);
 
+    /* check the client limit before creating or joining a room*/
+    if (client_count >= MAX_CLIENTS) {
+        pthread_mutex_unlock(&clients_mutex);
+
+        const char *error_message = "ERROR Maximum number of clients reached.\n";
+        send_all(client->clisockfd, error_message, strlen(error_message));
+        close(client->clisockfd);
+        free(client);
+        return NULL;
+    }
+
+    /* create a new room or find the requested existing room */
+
     if (strcmp(room_request, "new") == 0) {
         room_number = create_room();
     } else {
@@ -370,20 +383,12 @@ void *handle_client(void *arg)
     if (room_number < 0) {
         pthread_mutex_unlock(&clients_mutex);
 
-        send_all(client->clisockfd, "ERROR Invalid room request.\n", 28);
+        const char *error_message = "ERROR Invalid room request.\n";
+        send_all(client->clisockfd, error_message, strlen(error_message));
         close(client->clisockfd);
         free(client);
         return NULL;
     }  
-
-    if (client_count >= MAX_CLIENTS) {
-        pthread_mutex_unlock(&clients_mutex);
-
-        send_all(client->clisockfd, "ERROR Maximum number of clients reached.\n", 41);
-        close(client->clisockfd);
-        free(client);
-        return NULL;
-    }
 
     client->room_number = room_number;
     client->color = assign_color(room_number);
