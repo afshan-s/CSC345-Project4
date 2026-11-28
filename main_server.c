@@ -215,10 +215,11 @@ void add_activity(const char *message)
     }
 }
 
+
 /* display the recent activity in the server terminal */
 void print_activity(void)
 {
-    printf("\nRECENT ACTIVITY\n");
+    printf("RECENT ACTIVITY\n");
 
     if (activity_count == 0) {
         printf("No recent activity.\n");
@@ -227,6 +228,8 @@ void print_activity(void)
             printf("%s\n", recent_activity[i]);
         }
     }
+
+    printf("========================================================\n\n\n\n");
 
     fflush(stdout);
 }
@@ -237,28 +240,32 @@ void print_clients(void)
     CLIENT *current = head;
     int position = 1;
 
-    printf("\nCONNECTED CLIENTS (%d online)\n", client_count);
-    printf("-----------------------------------------------\n");
-    printf("#  | Username             | IP address\n");
-    printf("-----------------------------------------------\n");
+    printf("========================================================\n");
+    printf("CONNECTED CLIENTS (%d online)\n", client_count);
+    printf("________________________________________________________\n");
+    printf("#  | Username             | IP address       | Room\n");
+    printf("________________________________________________________\n");
 
     while (current != NULL) {
         if (current->username[0] == '\0') {
-            printf("%02d | %-20s | %s\n",
-                    position, "Waiting for username", current->ip_address);
+            printf("%02d | %-20s | %-16s | %03d\n",
+                   position, "Waiting for username",
+                   current->ip_address, current->room_number);
         } else {
-            printf("%02d | %-20s | %s\n",
-                    position, current->username, current->ip_address);
+            printf("%02d | %-20s | %-16s | %03d\n",
+                   position, current->username,
+                   current->ip_address, current->room_number);
         }
 
         position++;
         current = current->next;
     }
 
-    printf("-----------------------------------------------\n");
+    printf("--------------------------------------------------------\n");
 
     print_activity();
 }
+
 
 /* remove a disconnected client from the list */
 void remove_client(CLIENT *client)
