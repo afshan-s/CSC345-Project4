@@ -4,51 +4,97 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <libssh/libssh.h>
 
 #define PORT_NUM 5555
 #define BUFFER_SIZE 512
 #define USERNAME_SIZE 50
 
-/* store the socket used by the client threads */
-typedef struct _ThreadArgs {
-    int clisockfd;
-} ThreadArgs;
-
-/* recieve + display messages from server */
-void *receive_messages(void *arg)
+/* recieve + send chat messages through the SSH channel */
+void handle_chat(ssh_channel channel)
 {
-    ThreadArgs *args = (ThreadArgs *)arg;
     char buffer[BUFFER_SIZE];
+    fd_set read_fds;
+    struct timeval timeout;
     int n;
+    int ready;
 
     while (1) {
-        n = recv(args->clisockfd, buffer, sizeof(buffer) - 1, 0);
+        /* check for incoming messages from the server */
+        n = ssh_channel_poll_timeout(channel, 0, 0);
 
-        if (n <= 0) {
+        if (n == SSH_EOF || n == SSH_ERROR) {
             break;
         }
 
-        buffer[n] = '\0';
-        printf("%s", buffer);
-        fflush(stdout);
-    }
+        if (n > 0) {
+            n = ssh_channel_read(channel, buffer, sizeof(buffer) - 1, 0);
 
-    return NULL;
+            if (n <= 0) {
+                break;
+            }
+
+            buffer[n] = '\0';
+            printf("%s", buffer);
+            fflush(stdout);
+        }
+
+        /* check whether the user has typed a message */
+        FD_ZERO(&read_fds);
+        FD_SET(STDIN_FILENO, &read_fds);
+
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100000;
+
+        ready = select(STDIN_FILENO + 1, &read_fds, NULL, NULL, &timeout);
+
+        if (ready < 0) {
+            perror("ERROR checking keyboard input");
+            break;
+        }
+
+        if (ready > 0) {
+            if(fgets(buffer, sizeof(buffer), stdin) == NULL) {
+                break;
+            }
+
+            /* an empty message = client wants to leave */
+            if (buffer[0] == '\n') {
+                break;
+            }
+
+            int total_sent = 0;
+            int length = strlen(buffer);
+
+            while (total_sent < length) {
+                n = ssh_channel_write(channel, buffer + total_sent, 
+                                        length - total_sent);
+                
+                if (n <= 0) {
+                    fprintf(stderr, "ERROR sending message through SSH.\n");
+                    return;
+                }
+
+                total_sent += n;
+            }
+        }
+    }
 }
 
-/* keep sending until the entire message has been sent */
-int send_all(int sockfd, const char *message, int length)
+/* send all data through the SSH channel */
+int send_all(ssh_channel channel, const char *message, int length)
 {
     int total_sent = 0;
 
     while (total_sent < length) {
-        int n = send(sockfd, message + total_sent, 
-                    length - total_sent, MSG_NOSIGNAL);
-
-        if (n <= 0) {
+        int n = ssh_channel_write(channel, message + total_sent, 
+                                    length - total_sent);
+        
+        if ( n <= 0) {
             return -1;
         }
 
@@ -59,13 +105,13 @@ int send_all(int sockfd, const char *message, int length)
 }
 
 /* read a response from the server one line at a time */
-int receive_line(int sockfd, char *buffer, int size)
+int receive_line(ssh_channel channel, char *buffer, int size)
 {
     int total_received = 0;
     char ch;
 
     while (1) {
-        int n = recv(sockfd, &ch, 1, 0);
+        int n = ssh_channel_read(channel, &ch, 1, 0);
 
         if (n <= 0) {
             return n;
@@ -85,69 +131,107 @@ int receive_line(int sockfd, char *buffer, int size)
     return total_received;
 }
 
-
-/* read messages from user + send them to the server */
-void *send_messages(void *arg)
+/* close the SSH channel + session */
+void close_ssh(ssh_channel channel, ssh_session session)
 {
-    ThreadArgs *args = (ThreadArgs *)arg;
-    char buffer[BUFFER_SIZE];
-
-    while (fgets(buffer, sizeof(buffer), stdin) != NULL) {
-        /* an empty message means the client wants to leave*/
-        if (buffer[0] == '\n') {
-            break;
-        }
-
-        if (send_all(args->clisockfd, buffer, strlen(buffer)) < 0) {
-            perror("ERROR sending message");
-            break;
-        }
-    }
-
-    return NULL;
+    ssh_channel_close(channel);
+    ssh_channel_free(channel);
+    ssh_disconnect(session);
+    ssh_free(session);
 }
 
 /* connect to the server + setup the client */
 int main(int argc, char *argv[])
 {
-    int sockfd;
-    struct sockaddr_in serv_addr;
+    ssh_session session;
+    ssh_channel channel;
+    char *password;
+    const char *ssh_user;
+
     char username[USERNAME_SIZE + 1];
     char room_request[50];
     char response[BUFFER_SIZE];
     int room_number;
     int is_new_room = 0;
 
-    pthread_t receive_thread;
-    pthread_t send_thread;
-    ThreadArgs args;
-    int thread_status;
-
     if (argc != 2 && argc != 3) {
         printf("Usage: %s IP-address-of-server [room-number-or-new]\n", argv[0]);
         return 1;
     }
 
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    /* create SSH session */
+    session = ssh_new();
 
-    if (sockfd < 0) {
-        perror("ERROR opening socket");
+    if (session == NULL) {
+        fprintf(stderr, "ERROR creating SSH session.\n");
         return 1;
     }
 
-    memset(&serv_addr, 0, sizeof(serv_addr));
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(PORT_NUM);
+    /* use the server address + current Moose username */
+    ssh_user = getenv("USER");
 
-    if (inet_pton(AF_INET, argv[1], &serv_addr.sin_addr) <= 0) {
-        fprintf(stderr, "Invalid server IP address.\n");
-        close(sockfd);
+    if (ssh_user == NULL) {
+        fprintf(stderr, "ERROR finding SSH username.\n");
+        ssh_free(session);
         return 1;
     }
 
-    if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
-        perror("ERROR connecting to server");
-        close(sockfd);
+    ssh_options_set(session, SSH_OPTIONS_HOST, argv[1]);
+    ssh_options_set(session, SSH_OPTIONS_USER, ssh_user);
+
+    /* connect to SSH server */
+    if (ssh_connect(session) != SSH_OK) {
+        fprintf(stderr, "ERROR connecting through SSH: %s\n",
+                    ssh_get_error(session));
+        ssh_free(session);
+        return 1;
+    }
+
+    /* verify SSH server's identity */
+    if (ssh_session_is_known_server(session) != SSH_KNOWN_HOSTS_OK) {
+        fprintf(stderr, "ERROR: SSH server is not recognized in known_hosts.\n");
+        ssh_disconnect(session);
+        ssh_free(session);
+        return 1;
+    }
+
+    /* ask for MOOSE pwd without displaying */
+    password = getpass("Moose password: ");
+
+    if (password == NULL) {
+        fprintf(stderr, "ERROR reading password.\n");
+        ssh_disconnect(session);
+        ssh_free(session);
+        return 1;
+    }
+
+    /* authenticate with the SSH server */
+    if (ssh_userauth_password(session, NULL, password) != SSH_AUTH_SUCCESS) {
+        fprintf(stderr, "ERROR SSH authentication failed: %s\n",
+                ssh_get_error(session));
+        ssh_disconnect(session);
+        ssh_free(session);
+        return 1;
+    }
+
+    /* create SSH forwarding channel */
+    channel = ssh_channel_new(session);
+
+    if (channel == NULL) {
+        fprintf(stderr, "ERROR creating SSH channel.\n");
+        ssh_disconnect(session);
+        ssh_free(session);
+        return 1;
+    }
+
+    /* forwards chat traffic to the server's port 5555 */
+    if (ssh_channel_open_forward(channel, "127.0.0.1", PORT_NUM,
+                                "127.0.0.1", 0) != SSH_OK) {
+        fprintf(stderr, "ERROR opening SSH for forwardign channel: %s\n",
+                ssh_get_error(session));
+        ssh_channel_free(channel);
+        ssh_disconnect(session);
+        ssh_free(session);
         return 1;
     }
 
@@ -163,7 +247,7 @@ int main(int argc, char *argv[])
             if (endptr == argv[2] || *endptr != '\0' ||
                 requested_room <= 0 || requested_room > 2147483647L) {
                     fprintf(stderr, "Invalid room number.\n");
-                    close(sockfd);
+                    close_ssh(channel, session);
                     return 1;
                 }
             }
@@ -171,18 +255,18 @@ int main(int argc, char *argv[])
         snprintf(room_request, sizeof(room_request), "%s\n", argv[2]); 
     }
 
-    if(send_all(sockfd, room_request, strlen(room_request)) < 0) {
+    if(send_all(channel, room_request, strlen(room_request)) < 0) {
         perror("ERROR sending room request"); 
-        close(sockfd); 
+        close_ssh(channel, session);
         return 1; 
     }
 
     /* receive the server's room confirmation */
-    int n = receive_line(sockfd, response, sizeof(response)); 
+    int n = receive_line(channel, response, sizeof(response)); 
 
     if(n <= 0) {
         fprintf(stderr, "ERROR recieving room response.\n"); 
-        close(sockfd); 
+        close_ssh(channel, session);
         return 1; 
     }
 
@@ -191,11 +275,11 @@ int main(int argc, char *argv[])
         printf("Server says following options are available:\n");
 
         while (1) {
-            n = receive_line(sockfd, response, sizeof(response));
+            n = receive_line(channel, response, sizeof(response));
 
             if (n <= 0) {
                 fprintf(stderr, "ERROR receiving room list.\n");
-                close(sockfd);
+                close_ssh(channel, session);
                 return 1;
             }
 
@@ -210,7 +294,7 @@ int main(int argc, char *argv[])
         fflush(stdout);
 
         if (fgets(room_request, sizeof(room_request), stdin) == NULL) {
-            close(sockfd);
+            close_ssh(channel, session);
             return 1;
         }
 
@@ -222,17 +306,17 @@ int main(int argc, char *argv[])
 
         strcat(room_request, "\n");
 
-        if (send_all(sockfd, room_request, strlen(room_request)) < 0) {
+        if (send_all(channel, room_request, strlen(room_request)) < 0) {
             perror("ERROR sending room selection");
-            close(sockfd);
+            close_ssh(channel, session);
             return 1;
         }
 
-        n = receive_line(sockfd, response, sizeof(response));
+        n = receive_line(channel, response, sizeof(response));
 
         if (n <= 0) {
             fprintf(stderr, "ERROR receiving room confirmation.\n");
-            close(sockfd);
+            close_ssh(channel, session);
             return 1;
         }
     }
@@ -242,14 +326,14 @@ int main(int argc, char *argv[])
 
     if(strncmp(response, "OK ", 3) != 0) {
         fprintf(stderr, "%s\n", response); 
-        close(sockfd); 
+        close_ssh(channel, session);
         return 1;
     }
 
     if(sscanf(response, "OK %d", &room_number) != 1 ||
         room_number <= 0) {
         fprintf(stderr, "ERROR invalid room confirmation.\n"); 
-        close(sockfd); 
+        close_ssh(channel, session);
         return 1 ; 
     }
 
@@ -263,7 +347,7 @@ int main(int argc, char *argv[])
     fflush(stdout);
 
     if (fgets(username, USERNAME_SIZE, stdin) == NULL) {
-        close(sockfd);
+        close_ssh(channel, session);
         return 1;
     }
 
@@ -276,44 +360,22 @@ int main(int argc, char *argv[])
 
     if (username[0] == '\0') {
         printf("Username cannot be empty.\n");
-        close(sockfd);
+        close_ssh(channel, session);
         return 1;
     }
 
     strcat(username, "\n");
 
-    if (send_all(sockfd, username, strlen(username)) < 0) {
+    if (send_all(channel, username, strlen(username)) < 0) {
         perror("ERROR sending username");
-        close(sockfd);
+        close_ssh(channel, session);
         return 1;
     }
 
-    /* start seperate threads fr sending + recieving messages */
-    args.clisockfd = sockfd;
+    /* handle chat messages through SSH channel */
+    handle_chat(channel);
 
-    thread_status = pthread_create(&receive_thread, NULL, receive_messages, &args);
-
-    if (thread_status != 0) {
-        fprintf(stderr, "ERROR creating receive thread: %s\n", strerror(thread_status));
-        close(sockfd);
-        return 1;
-    }
-
-    thread_status = pthread_create(&send_thread, NULL, send_messages, &args);
-
-    if (thread_status != 0) {
-        fprintf(stderr, "ERROR creating send thread: %s\n", strerror(thread_status));
-        close(sockfd);
-        pthread_cancel(receive_thread);
-        pthread_join(receive_thread, NULL);
-        return 1;
-    }
-
-    pthread_join(send_thread, NULL);
-    shutdown(sockfd, SHUT_WR);
-    pthread_join(receive_thread, NULL);
-
-    close(sockfd);
+    close_ssh(channel, session);
     return 0;
 
 }

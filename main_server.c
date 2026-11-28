@@ -471,6 +471,7 @@ void *handle_client(void *arg)
 
     client->room_number = room_number;
     client->color = assign_color(room_number);
+
     add_client(client);
     print_clients();
 
