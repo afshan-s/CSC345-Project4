@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <time.h>
+#include <errno.h>
 
 #define PORT_NUM 5555
 #define TRANSFER_PORT 5556
@@ -181,9 +182,9 @@ void *accept_transfer_connections(void *arg)
     int serverfd = *(int *)arg;
 
     while (1) {
-        int *newsockfd = accept(serverfd, NULL, NULL);
+        int newsockfd = accept(serverfd, NULL, NULL);
 
-        if (newsockfd == 0) {
+        if (newsockfd < 0) {
             continue;
         }
 
@@ -199,9 +200,9 @@ void *accept_transfer_connections(void *arg)
         pthread_t tid;
 
         if (pthread_create(&tid, NULL, 
-                            handle_transfer_connection, newsockfd) != 0) {
-            close(*newsockfd);
-            free(newsockfd);
+                            handle_transfer_connection, clientfd) != 0) {
+            close(newsockfd);
+            free(clientfd);
             continue;
         }
 
@@ -504,45 +505,55 @@ void *transfer_file(void *arg)
 
     pthread_mutex_lock(&transfer_mutex);
 
-while (transfer->accepted == 0 ||
-       (transfer->accepted == 1 &&
-        (transfer->sender_fd == -1 || transfer->receiver_fd == -1))) {
-    pthread_cond_wait(&transfer->ready, &transfer_mutex);
-}
-
-/* stop the transfer if the receiver rejected it */
-/* stop the transfer if it was rejected or cancelled */
-if (transfer->accepted == -1) {
-    sender_fd = transfer->sender_fd;
-    receiver_fd = transfer->receiver_fd;
-
-    transfer->sender_fd = -1;
-    transfer->receiver_fd = -1;
-
-    TRANSFER **current = &transfer_head;
-
-    while (*current != NULL && *current != transfer) {
-        current = &(*current)->next;
+    while (transfer->accepted == 0) {
+        pthread_cond_wait(&transfer->ready, &transfer_mutex);
     }
 
-    if (*current == transfer) {
-        *current = transfer->next;
+    if (transfer->accepted == 1) {
+        struct timespec deadline;
+
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 60;
+
+        while (transfer->accepted == 1 &&
+               (transfer->sender_fd == -1 ||
+                transfer->receiver_fd == -1)) {
+
+            int result = pthread_cond_timedwait(
+                &transfer->ready, &transfer_mutex, &deadline);
+
+            if (result == ETIMEDOUT) {
+                transfer->accepted = -1;
+                break;
+            }
+        }
     }
 
-    pthread_mutex_unlock(&transfer_mutex);
+    if (transfer->accepted == -1) {
+        sender_fd = transfer->sender_fd;
+        receiver_fd = transfer->receiver_fd;
+        transfer->sender_fd = -1;
+        transfer->receiver_fd = -1;
 
-    if (sender_fd != -1) {
-        close(sender_fd);
+        TRANSFER **current = &transfer_head;
+
+        while (*current != NULL && *current != transfer) {
+            current = &(*current)->next;
+        }
+
+        if (*current == transfer) {
+            *current = transfer->next;
+        }
+
+        pthread_mutex_unlock(&transfer_mutex);
+
+        if (sender_fd != -1) close(sender_fd);
+        if (receiver_fd != -1) close(receiver_fd);
+
+        pthread_cond_destroy(&transfer->ready);
+        free(transfer);
+        return NULL;
     }
-
-    if (receiver_fd != -1) {
-        close(receiver_fd);
-    }
-
-    pthread_cond_destroy(&transfer->ready);
-    free(transfer);
-    return NULL;
-}
 
     sender_fd = transfer->sender_fd;
     receiver_fd = transfer->receiver_fd;
@@ -718,15 +729,21 @@ void handle_send_request(CLIENT *sender, char *command)
     }
 
     char receiver_message[BUFFER_SIZE];
+    char pending_message[BUFFER_SIZE];
 
     snprintf(receiver_message, sizeof(receiver_message),
              "[FILE-REQUEST] %d %s %s %s\n",
              transfer->transfer_id, sender->username,
              file_name, transfer->receiver_token);
 
-    send_all(sender->clisockfd,
-    "File request sent. Waiting for receiver.\n",
-    42);
+    snprintf(pending_message, sizeof(pending_message),
+             "[TRANSFER-PENDING] %d %s\n",
+             transfer->transfer_id, file_name);
+
+    /* notify the sender that the request is pending */
+    send_all(sender->clisockfd, pending_message, strlen(pending_message));
+
+    /* send the file request to the receiver */
     send_all(receiver->clisockfd, receiver_message, strlen(receiver_message));
 
     pthread_mutex_unlock(&clients_mutex);
@@ -792,16 +809,29 @@ void handle_transfer_response(CLIENT *receiver, char *command)
         send_all(transfer->sender->clisockfd,
                  sender_message, strlen(sender_message));
 
-        send_all(receiver->clisockfd, "Transfer accepted.\n", 19);
+        send_all(receiver->clisockfd, 
+                "Transfer accepted.\n",
+                 strlen("Transfer accepted.\n"));
+
     } else if (response == 'N' || response == 'n') {
         transfer->accepted = -1;
         pthread_cond_broadcast(&transfer->ready);
 
-        send_all(receiver->clisockfd, "Transfer rejected.\n", 19);
+        send_all(receiver->clisockfd, 
+                "Transfer rejected.\n",
+                 strlen("Transfer rejected.\n"));
+
+        send_all(transfer->sender->clisockfd,
+                "Receiver rejected the file transfer.\n",
+                 strlen("Receiver rejected the file transfer.\n"));
+
     } else {
         pthread_mutex_unlock(&transfer_mutex);
         pthread_mutex_unlock(&clients_mutex);
-        send_all(receiver->clisockfd, "Please enter Y or N.\n", 21);
+        
+        send_all(receiver->clisockfd, 
+                "Please enter Y or N.\n",
+                strlen("Please enter Y or N.\n"));
         return;
     }
 

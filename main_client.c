@@ -29,6 +29,20 @@ typedef struct _TransferArgs {
     char password[256];
 } TransferArgs;
 
+typedef struct _PendingTransfer {
+    int transfer_id;
+    char file_name[256];
+    struct _PendingTransfer *next;
+} PendingTransfer;
+
+int send_all(ssh_channel channel, const char *message, int length);
+int send_transfer_token(ssh_channel channel, const char *token);
+void *file_transfer_worker(void *arg);
+void process_server_line(ssh_channel channel, char *line,
+                        PendingTransfer **pending,
+                        const char *host, const char *ssh_user,
+                        const char *password);
+
 /* open a separate SSH connection for file transfers */
 int open_transfer_channel(TransferArgs *args)
 {
@@ -98,17 +112,405 @@ void close_transfer_channel(TransferArgs *args)
     }
 }
 
-/* recieve + send chat messages through the SSH channel */
-void handle_chat(ssh_channel channel)
+/* handle sending or receiving a file in a separate thread */
+void *file_transfer_worker(void *arg)
+{
+    TransferArgs *args = (TransferArgs *)arg;
+    int file_fd = -1;
+    int success = 0;
+    struct stat file_info;
+    char buffer[BUFFER_SIZE];
+
+    if (args->is_sender) {
+        file_fd = open(args->file_name, O_RDONLY);
+
+        if (file_fd < 0) {
+            perror("Could not open file");
+            free(args);
+            return NULL;
+        }
+
+        if (fstat(file_fd, &file_info) < 0 || file_info.st_size < 0) {
+            perror("Could not get file size");
+            close(file_fd);
+            free(args);
+            return NULL;
+        }
+
+    } else {
+        if (strchr(args->file_name, '/') != NULL ||
+            strcmp(args->file_name, ".") == 0 ||
+            strcmp(args->file_name, "..") == 0) {
+            printf("Invalid file name.\n");
+            free(args);
+            return NULL;
+        }
+
+        file_fd = open(args->file_name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+        if (file_fd < 0) {
+            printf("Cannot receive file. File already exists or cannot be created.\n");
+            free(args);
+            return NULL;
+        }
+    }
+
+    if (open_transfer_channel(args) != SSH_OK) {
+        printf("Could not open secure file transfer connection.\n");
+
+        close(file_fd);
+
+        if (!args->is_sender) {
+            unlink(args->file_name);
+        }
+
+        free(args);
+        return NULL;
+    }
+
+    if (send_transfer_token(args->channel, args->token) != SSH_OK) {
+        printf("Could not start file transfer.\n");
+        close(file_fd);
+        close_transfer_channel(args);
+
+        if (!args->is_sender) {
+            unlink(args->file_name);
+        }
+
+        free(args);
+        return NULL;
+    }
+
+    if (args->is_sender) {
+        /* send the expected file size before the file contents */
+        char size_header[22];
+
+        snprintf(size_header, sizeof(size_header), "%020llu\n",
+                 (unsigned long long)file_info.st_size);
+
+        if (send_all(args->channel, size_header, 21) != SSH_OK) {
+            printf("File transfer failed: %s\n", args->file_name);
+        } else {
+            unsigned long long remaining =
+                (unsigned long long)file_info.st_size;
+
+            success = 1;
+
+            /* send exactly the number of bytes recorded in the header */
+            while (remaining > 0) {
+                int amount = sizeof(buffer);
+
+                if (remaining < (unsigned long long)amount) {
+                    amount = (int)remaining;
+                }
+
+                ssize_t n = read(file_fd, buffer, amount);
+
+                if (n <= 0) {
+                    success = 0;
+                    break;
+                }
+
+                if (send_all(args->channel, buffer, (int)n) != SSH_OK) {
+                    success = 0;
+                    break;
+                }
+
+                remaining -= (unsigned long long)n;
+            }
+
+            if (success) {
+                if (ssh_channel_send_eof(args->channel) != SSH_OK) {
+                    success = 0;
+                }
+            }
+        }
+
+    } else {
+        /* receive the expected file size */
+        char size_header[22];
+        int received = 0;
+
+        while (received < 21) {
+            int n = ssh_channel_read(args->channel,
+                                     size_header + received,
+                                     21 - received, 0);
+
+            if (n <= 0) {
+                break;
+            }
+
+            received += n;
+        }
+
+        if (received == 21 && size_header[20] == '\n') {
+            unsigned long long expected_size = 0;
+            int valid_header = 1;
+
+            /* check that the header contains only digits */
+            for (int i = 0; i < 20; i++) {
+                if (size_header[i] < '0' || size_header[i] > '9') {
+                    valid_header = 0;
+                    break;
+                }
+            }
+
+            if (valid_header) {
+                size_header[20] = '\0';
+                expected_size = strtoull(size_header, NULL, 10);
+
+                unsigned long long remaining = expected_size;
+                success = 1;
+
+                /* receive exactly the expected number of bytes */
+                while (remaining > 0) {
+                    int amount = sizeof(buffer);
+
+                    if (remaining < (unsigned long long)amount) {
+                        amount = (int)remaining;
+                    }
+
+                    int n = ssh_channel_read(args->channel,
+                                             buffer, amount, 0);
+
+                    if (n <= 0) {
+                        success = 0;
+                        break;
+                    }
+
+                    int written = 0;
+
+                    while (written < n) {
+                        ssize_t w = write(file_fd,
+                                          buffer + written,
+                                          n - written);
+
+                        if (w <= 0) {
+                            success = 0;
+                            break;
+                        }
+
+                        written += (int)w;
+                    }
+
+                    if (!success) {
+                        break;
+                    }
+
+                    remaining -= (unsigned long long)n;
+                }
+
+                /* make sure the sender has finished sending */
+                if (success) {
+                    int extra = ssh_channel_read(args->channel,
+                                                 buffer, 1, 0);
+
+                    if (extra != 0) {
+                        success = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    close(file_fd);
+    close_transfer_channel(args);
+
+    if (success) {
+        if (args->is_sender) {
+            printf("File transfer sent: %s\n", args->file_name);
+        } else {
+            printf("File transfer received: %s\n", args->file_name);
+        }
+    } else {
+        printf("File transfer failed: %s\n", args->file_name);
+
+        if (!args->is_sender) {
+            unlink(args->file_name);
+        }
+    }
+
+    free(args);
+    return NULL;
+}
+
+/* process file-transfer messages from the server */
+void process_server_line(ssh_channel channel, char *line,
+                         PendingTransfer **pending,
+                         const char *host, const char *ssh_user,
+                         const char *password)
+{
+    int transfer_id;
+    char file_name[256];
+    char token[33];
+    char sender_name[50];
+
+    /* remember a file transfer requested by this client */
+    if (sscanf(line, "[TRANSFER-PENDING] %d %255s",
+               &transfer_id, file_name) == 2) {
+
+        PendingTransfer *item = malloc(sizeof(PendingTransfer));
+
+        if (item == NULL) {
+            fprintf(stderr, "ERROR storing pending transfer.\n");
+            return;
+        }
+
+        item->transfer_id = transfer_id;
+        snprintf(item->file_name, sizeof(item->file_name),
+                 "%s", file_name);
+
+        item->next = *pending;
+        *pending = item;
+
+        printf("File request sent. Waiting for receiver.\n");
+        return;
+    }
+
+    /* start sending a file after the receiver accepts */
+    if (sscanf(line, "[TRANSFER-ACCEPTED] %d %32s",
+               &transfer_id, token) == 2) {
+
+        PendingTransfer **current = pending;
+
+        while (*current != NULL &&
+               (*current)->transfer_id != transfer_id) {
+            current = &(*current)->next;
+        }
+
+        if (*current == NULL) {
+            printf("Could not find pending transfer %d.\n", transfer_id);
+            return;
+        }
+
+        PendingTransfer *item = *current;
+        *current = item->next;
+
+        TransferArgs *args = calloc(1, sizeof(TransferArgs));
+
+        if (args == NULL) {
+            fprintf(stderr, "ERROR preparing sender transfer.\n");
+            free(item);
+            return;
+        }
+
+        args->is_sender = 1;
+
+        snprintf(args->file_name, sizeof(args->file_name),
+                 "%s", item->file_name);
+        snprintf(args->token, sizeof(args->token), "%s", token);
+        snprintf(args->host, sizeof(args->host), "%s", host);
+        snprintf(args->ssh_user, sizeof(args->ssh_user), "%s", ssh_user);
+        snprintf(args->password, sizeof(args->password), "%s", password);
+
+        free(item);
+
+        pthread_t tid;
+
+        if (pthread_create(&tid, NULL, file_transfer_worker, args) != 0) {
+            fprintf(stderr, "ERROR starting sender transfer thread.\n");
+            free(args);
+            return;
+        }
+
+        pthread_detach(tid);
+        return;
+    }
+
+    /* handle an incoming file request */
+    if (sscanf(line, "[FILE-REQUEST] %d %49s %255s %32s",
+               &transfer_id, sender_name, file_name, token) == 4) {
+
+        char answer[20];
+        char response[BUFFER_SIZE];
+        TransferArgs *args = NULL;
+        char choice = 'N';
+
+        printf("\n%s wants to send you %s. Accept? (Y/N): ",
+               sender_name, file_name);
+        fflush(stdout);
+
+        if (fgets(answer, sizeof(answer), stdin) != NULL) {
+            choice = answer[0];
+        }
+
+        if (choice == 'Y' || choice == 'y') {
+
+            if (strchr(file_name, '/') != NULL ||
+                strcmp(file_name, ".") == 0 ||
+                strcmp(file_name, "..") == 0 ||
+                access(file_name, F_OK) == 0) {
+
+                printf("Cannot receive file. Invalid filename or file already exists.\n");
+                choice = 'N';
+
+            } else {
+                args = calloc(1, sizeof(TransferArgs));
+
+                if (args == NULL) {
+                    fprintf(stderr, "ERROR preparing receiver transfer.\n");
+                    choice = 'N';
+                } else {
+                    args->is_sender = 0;
+
+                    snprintf(args->file_name, sizeof(args->file_name),
+                             "%s", file_name);
+                    snprintf(args->token, sizeof(args->token),
+                             "%s", token);
+                    snprintf(args->host, sizeof(args->host),
+                             "%s", host);
+                    snprintf(args->ssh_user, sizeof(args->ssh_user),
+                             "%s", ssh_user);
+                    snprintf(args->password, sizeof(args->password),
+                             "%s", password);
+                }
+            }
+        }
+
+        snprintf(response, sizeof(response), "[ACCEPT] %d %c\n",
+                 transfer_id,
+                 (choice == 'Y' || choice == 'y') ? 'Y' : 'N');
+
+        if (send_all(channel, response, strlen(response)) < 0) {
+            free(args);
+            return;
+        }
+
+        /* start the receiver thread after sending the acceptance */
+        if (args != NULL) {
+            pthread_t tid;
+
+            if (pthread_create(&tid, NULL,
+                               file_transfer_worker, args) != 0) {
+                fprintf(stderr, "ERROR starting receiver transfer thread.\n");
+                free(args);
+            } else {
+                pthread_detach(tid);
+            }
+        }
+
+        return;
+    }
+
+    /* display ordinary chat messages */
+    printf("%s\n", line);
+    fflush(stdout);
+}
+
+/* receive and send chat messages through the SSH channel */
+void handle_chat(ssh_channel channel, const char *host,
+                 const char *ssh_user, const char *password)
 {
     char buffer[BUFFER_SIZE];
+    char line[BUFFER_SIZE];
+    int line_length = 0;
     fd_set read_fds;
     struct timeval timeout;
     int n;
     int ready;
+    PendingTransfer *pending = NULL;
 
     while (1) {
-        /* check for incoming messages from the server */
         n = ssh_channel_poll_timeout(channel, 0, 0);
 
         if (n == SSH_EOF || n == SSH_ERROR) {
@@ -116,18 +518,26 @@ void handle_chat(ssh_channel channel)
         }
 
         if (n > 0) {
-            n = ssh_channel_read(channel, buffer, sizeof(buffer) - 1, 0);
+            n = ssh_channel_read(channel, buffer, sizeof(buffer), 0);
 
             if (n <= 0) {
                 break;
             }
 
-            buffer[n] = '\0';
-            printf("%s", buffer);
-            fflush(stdout);
+            for (int i = 0; i < n; i++) {
+                if (buffer[i] == '\n') {
+                    line[line_length] = '\0';
+
+                    process_server_line(channel, line, &pending,
+                                        host, ssh_user, password);
+
+                    line_length = 0;
+                } else if (line_length < BUFFER_SIZE - 1) {
+                    line[line_length++] = buffer[i];
+                }
+            }
         }
 
-        /* check whether the user has typed a message */
         FD_ZERO(&read_fds);
         FD_SET(STDIN_FILENO, &read_fds);
 
@@ -142,30 +552,25 @@ void handle_chat(ssh_channel channel)
         }
 
         if (ready > 0) {
-            if(fgets(buffer, sizeof(buffer), stdin) == NULL) {
+            if (fgets(buffer, sizeof(buffer), stdin) == NULL) {
                 break;
             }
 
-            /* an empty message = client wants to leave */
             if (buffer[0] == '\n') {
                 break;
             }
 
-            int total_sent = 0;
-            int length = strlen(buffer);
-
-            while (total_sent < length) {
-                n = ssh_channel_write(channel, buffer + total_sent, 
-                                        length - total_sent);
-                
-                if (n <= 0) {
-                    fprintf(stderr, "ERROR sending message through SSH.\n");
-                    return;
-                }
-
-                total_sent += n;
+            if (send_all(channel, buffer, strlen(buffer)) < 0) {
+                fprintf(stderr, "ERROR sending chat message.\n");
+                break;
             }
         }
+    }
+
+    while (pending != NULL) {
+        PendingTransfer *next = pending->next;
+        free(pending);
+        pending = next;
     }
 }
 
@@ -486,7 +891,7 @@ int main(int argc, char *argv[])
     }
 
     /* handle chat messages through SSH channel */
-    handle_chat(channel);
+    handle_chat(channel, argv[1], ssh_user, password);
 
     close_ssh(channel, session);
     return 0;
