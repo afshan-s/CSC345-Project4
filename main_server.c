@@ -10,6 +10,7 @@
 #include <time.h>
 
 #define PORT_NUM 5555
+#define TRANSFER_PORT 5556
 #define MAX_CLIENTS 100
 #define BUFFER_SIZE 512
 
@@ -20,6 +21,7 @@ typedef struct _CLIENT {
     char ip_address[INET_ADDRSTRLEN];
     int color;
     int room_number;
+
     struct _CLIENT *next;
 } CLIENT;
 
@@ -29,14 +31,32 @@ typedef struct _ROOM {
     struct _ROOM *next;
 } ROOM;
 
+/* keep track of individual file transfers */
+typedef struct _TRANSFER {
+    int transfer_id;
+    CLIENT *sender;
+    CLIENT *receiver;
+    char sender_token[33];
+    char receiver_token[33];
+    int sender_fd;
+    int receiver_fd;
+    int accepted;
+    pthread_cond_t ready;
+    struct _TRANSFER *next;
+} TRANSFER;
+
 /* keep track of connected clients + recent room activity */
 CLIENT *head = NULL;
 ROOM *room_head = NULL;
 int next_room_number = 1;
+TRANSFER *transfer_head = NULL;
+int next_transfer_id = 1;
+pthread_mutex_t transfer_mutex = PTHREAD_MUTEX_INITIALIZER;
 int client_count = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 char recent_activity[3][BUFFER_SIZE];
 int activity_count = 0;
+int receive_line(int sockfd, char *buffer, int size);
 
 /* find a room using its room number*/
 ROOM *find_room(int room_number){
@@ -51,6 +71,171 @@ ROOM *find_room(int room_number){
     }
 
     return NULL; 
+}
+
+/* find an active file tranfer using its ID */
+TRANSFER *find_transfer(int transfer_id)
+{
+    TRANSFER *current = transfer_head;
+
+    while (current != NULL) {
+        if (current->transfer_id == transfer_id) {
+            return current;
+        }
+
+        current = current->next;
+    }
+
+    return NULL;
+}
+
+/* find a connected client using their username */
+CLIENT *find_client_by_username(const char *username)
+{
+    CLIENT *current = head;
+
+    while (current != NULL) {
+        if (strcmp(current->username, username) == 0) {
+            return current;
+        }
+
+        current = current->next;
+    }
+
+    return NULL;
+}
+
+/* find a transfer using its connection token */
+TRANSFER *find_transfer_by_token(const char *token, int *is_sender)
+{
+    TRANSFER *current = transfer_head;
+
+    while (current != NULL) {
+        if (strcmp(current->sender_token, token) == 0) {
+            *is_sender = 1;
+            return current;
+        }
+
+        if (strcmp(current->receiver_token, token) == 0) {
+            *is_sender = 0;
+            return current;
+        }
+
+        current = current->next;
+    }
+
+    return NULL;
+}
+
+/* handle a new file-transfer connection */
+void *handle_transfer_connection(void *arg)
+{
+    int sockfd = *(int *)arg;
+    free(arg);
+
+    char token[BUFFER_SIZE];
+    int is_sender = 0;
+
+    if (receive_line(sockfd, token, sizeof(token)) <= 0) {
+        close(sockfd);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&transfer_mutex);
+
+    TRANSFER *transfer = find_transfer_by_token(token, &is_sender);
+
+    if (transfer == NULL || transfer->accepted != 1) {
+        pthread_mutex_unlock(&transfer_mutex);
+        close(sockfd);
+        return NULL;
+    }
+
+    if (is_sender) {
+        if (transfer->sender_fd != -1) {
+            pthread_mutex_unlock(&transfer_mutex);
+            close(sockfd);
+            return NULL;
+        }
+
+        transfer->sender_fd = sockfd;
+    } else {
+        if (transfer->receiver_fd != -1) {
+            pthread_mutex_unlock(&transfer_mutex);
+            close(sockfd);
+            return NULL;
+        }
+
+        transfer->receiver_fd = sockfd;
+    }
+
+    pthread_cond_broadcast(&transfer->ready);
+    pthread_mutex_unlock(&transfer_mutex);
+
+    return NULL;
+    }
+
+/* accept incoming file-transfer connections */
+void *accept_transfer_connections(void *arg)
+{
+    int serverfd = *(int *)arg;
+
+    while (1) {
+        int *newsockfd = accept(serverfd, NULL, NULL);
+
+        if (newsockfd == 0) {
+            continue;
+        }
+
+        int *clientfd = malloc(sizeof(int));
+
+        if (clientfd == NULL) {
+            close(newsockfd);
+            continue;
+        }
+
+        *clientfd = newsockfd;
+
+        pthread_t tid;
+
+        if (pthread_create(&tid, NULL, 
+                            handle_transfer_connection, newsockfd) != 0) {
+            close(*newsockfd);
+            free(newsockfd);
+            continue;
+        }
+
+        pthread_detach(tid);
+    }
+
+    return NULL;
+}
+
+/* generate a unique token for a file-transfer connection */
+int generate_token(char *token)
+{
+    unsigned char bytes[16];
+    const char hex[] = "0123456789abcdef";
+    FILE *random_file = fopen("/dev/urandom", "rb");
+
+    if (random_file == NULL) {
+        return -1;
+    }
+
+    if (fread(bytes, 1, sizeof(bytes), random_file) != sizeof(bytes)) {
+        fclose(random_file);
+        return -1;
+    }
+
+    fclose(random_file);
+
+    for (int i = 0; i < 16; i++) {
+        token[i * 2] = hex[bytes[i] >> 4];
+        token[i * 2 + 1] = hex[bytes[i] & 0x0F];
+    }
+
+    token[32] = '\0';
+    return 0;
 }
 
 /* create a new room + assign it a unique number*/
@@ -309,6 +494,321 @@ int send_all(int sockfd, const char *message, int length)
     return 0;
 }
 
+/* transfer file data from the sender to the receiver */
+void *transfer_file(void *arg)
+{
+    TRANSFER *transfer = (TRANSFER *)arg;
+    char buffer[BUFFER_SIZE];
+    int sender_fd;
+    int receiver_fd;
+
+    pthread_mutex_lock(&transfer_mutex);
+
+while (transfer->accepted == 0 ||
+       (transfer->accepted == 1 &&
+        (transfer->sender_fd == -1 || transfer->receiver_fd == -1))) {
+    pthread_cond_wait(&transfer->ready, &transfer_mutex);
+}
+
+/* stop the transfer if the receiver rejected it */
+/* stop the transfer if it was rejected or cancelled */
+if (transfer->accepted == -1) {
+    sender_fd = transfer->sender_fd;
+    receiver_fd = transfer->receiver_fd;
+
+    transfer->sender_fd = -1;
+    transfer->receiver_fd = -1;
+
+    TRANSFER **current = &transfer_head;
+
+    while (*current != NULL && *current != transfer) {
+        current = &(*current)->next;
+    }
+
+    if (*current == transfer) {
+        *current = transfer->next;
+    }
+
+    pthread_mutex_unlock(&transfer_mutex);
+
+    if (sender_fd != -1) {
+        close(sender_fd);
+    }
+
+    if (receiver_fd != -1) {
+        close(receiver_fd);
+    }
+
+    pthread_cond_destroy(&transfer->ready);
+    free(transfer);
+    return NULL;
+}
+
+    sender_fd = transfer->sender_fd;
+    receiver_fd = transfer->receiver_fd;
+
+    pthread_mutex_unlock(&transfer_mutex);
+
+    int n;
+
+    while ((n = recv(sender_fd, buffer, sizeof(buffer), 0)) > 0) {
+        if (send_all(receiver_fd, buffer, n) < 0) {
+            break;
+        }
+    }
+
+    shutdown(receiver_fd, SHUT_WR);
+
+    pthread_mutex_lock(&transfer_mutex);
+
+    transfer->sender_fd = -1;
+    transfer->receiver_fd = -1;
+
+    TRANSFER **current = &transfer_head;
+
+    while (*current != NULL) {
+        if (*current == transfer) {
+            *current = transfer->next;
+            break;
+        }
+
+        current = &(*current)->next;
+    }
+
+    pthread_mutex_unlock(&transfer_mutex);
+
+    close(sender_fd);
+    close(receiver_fd);
+
+    pthread_cond_destroy(&transfer->ready);
+    free(transfer);
+
+    return NULL;
+}
+
+/* cancel active transfers when a client disconnects */
+void cancel_transfers_for_client(CLIENT *client)
+{
+    pthread_mutex_lock(&transfer_mutex);
+
+    TRANSFER *current = transfer_head;
+
+    while (current != NULL) {
+        if (current->sender == client || current->receiver == client) {
+            current->accepted = -1;
+
+            if (current->sender_fd != -1) {
+                shutdown(current->sender_fd, SHUT_RDWR);
+            }
+
+            if (current->receiver_fd != -1) {
+                shutdown(current->receiver_fd, SHUT_RDWR);
+            }
+
+            pthread_cond_broadcast(&current->ready);
+        }
+
+        current = current->next;
+    }
+
+    pthread_mutex_unlock(&transfer_mutex);
+}
+
+/* create and start a new file transfer */
+TRANSFER *create_transfer(CLIENT *sender, CLIENT *receiver)
+{
+    TRANSFER *transfer = malloc(sizeof(TRANSFER));
+
+    if (transfer == NULL) {
+        return NULL;
+    }
+
+    transfer->sender = sender;
+    transfer->receiver = receiver;
+    transfer->sender_fd = -1;
+    transfer->receiver_fd = -1;
+    transfer->accepted = 0;
+
+    if (generate_token(transfer->sender_token) != 0 ||
+        generate_token(transfer->receiver_token) != 0) {
+        free(transfer);
+        return NULL;
+    }
+
+    if (pthread_cond_init(&transfer->ready, NULL) != 0) {
+        free(transfer);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&transfer_mutex);
+
+    transfer->transfer_id = next_transfer_id++;
+    transfer->next = transfer_head;
+    transfer_head = transfer;
+
+    pthread_mutex_unlock(&transfer_mutex);
+
+    pthread_t transfer_tid;
+
+
+if (pthread_create(&transfer_tid, NULL, transfer_file, transfer) != 0) {
+    pthread_mutex_lock(&transfer_mutex);
+
+    TRANSFER **current = &transfer_head;
+
+    while (*current != NULL && *current != transfer) {
+        current = &(*current)->next;
+    }
+
+    if (*current == transfer) {
+        *current = transfer->next;
+    }
+
+    pthread_mutex_unlock(&transfer_mutex);
+
+        pthread_cond_destroy(&transfer->ready);
+        free(transfer);
+        return NULL;
+    }
+
+    pthread_detach(transfer_tid);
+
+    return transfer;
+}
+
+/* handle a request to send a file to another client */
+void handle_send_request(CLIENT *sender, char *command)
+{
+    char receiver_name[50];
+    char file_name[256];
+
+    if (sscanf(command, "[SEND] %49s %255s",
+               receiver_name, file_name) != 2) {
+        send_all(sender->clisockfd,
+                 "Invalid command. Use: [SEND] username filename\n",
+                 48);
+        return;
+    }
+
+    pthread_mutex_lock(&clients_mutex);
+
+    CLIENT *receiver = find_client_by_username(receiver_name);
+
+    if (receiver == NULL) {
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(sender->clisockfd, "User not found.\n", 16);
+        return;
+    }
+
+    if (receiver == sender || receiver->room_number != sender->room_number) {
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(sender->clisockfd,
+                 "File transfers are only allowed between other users in your room.\n",
+                 67);
+        return;
+    }
+
+    TRANSFER *transfer = create_transfer(sender, receiver);
+
+    if (transfer == NULL) {
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(sender->clisockfd,
+                 "Could not start file transfer.\n", 31);
+        return;
+    }
+
+    char receiver_message[BUFFER_SIZE];
+
+    snprintf(receiver_message, sizeof(receiver_message),
+             "[FILE-REQUEST] %d %s %s %s\n",
+             transfer->transfer_id, sender->username,
+             file_name, transfer->receiver_token);
+
+    send_all(sender->clisockfd,
+    "File request sent. Waiting for receiver.\n",
+    42);
+    send_all(receiver->clisockfd, receiver_message, strlen(receiver_message));
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+/* handle the receiver's response to a file request */
+void handle_transfer_response(CLIENT *receiver, char *command)
+{
+    int transfer_id;
+    char response;
+
+    if (sscanf(command, "[ACCEPT] %d %c", &transfer_id, &response) != 2) {
+        send_all(receiver->clisockfd, "Invalid transfer response.\n", 27);
+        return;
+    }
+
+    pthread_mutex_lock(&clients_mutex);
+    pthread_mutex_lock(&transfer_mutex);
+
+    TRANSFER *transfer = find_transfer(transfer_id);
+
+    if (transfer == NULL || transfer->receiver != receiver) {
+        pthread_mutex_unlock(&transfer_mutex);
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(receiver->clisockfd, "Transfer not found.\n", 20);
+        return;
+    }
+
+    int sender_connected = 0;
+    CLIENT *current = head;
+
+    while (current != NULL) {
+        if (current == transfer->sender) {
+            sender_connected = 1;
+            break;
+        }
+
+        current = current->next;
+    }
+
+    if (transfer->accepted != 0 || !sender_connected) {
+        if (!sender_connected && transfer->accepted == 0) {
+            transfer->accepted = -1;
+            pthread_cond_broadcast(&transfer->ready);
+        }
+
+        pthread_mutex_unlock(&transfer_mutex);
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(receiver->clisockfd, "Transfer is no longer available.\n", 33);
+        return;
+    }
+
+    if (response == 'Y' || response == 'y') {
+        transfer->accepted = 1;
+        pthread_cond_broadcast(&transfer->ready);
+
+        char sender_message[BUFFER_SIZE];
+
+        snprintf(sender_message, sizeof(sender_message),
+                 "[TRANSFER-ACCEPTED] %d %s\n",
+                 transfer->transfer_id, transfer->sender_token);
+
+        send_all(transfer->sender->clisockfd,
+                 sender_message, strlen(sender_message));
+
+        send_all(receiver->clisockfd, "Transfer accepted.\n", 19);
+    } else if (response == 'N' || response == 'n') {
+        transfer->accepted = -1;
+        pthread_cond_broadcast(&transfer->ready);
+
+        send_all(receiver->clisockfd, "Transfer rejected.\n", 19);
+    } else {
+        pthread_mutex_unlock(&transfer_mutex);
+        pthread_mutex_unlock(&clients_mutex);
+        send_all(receiver->clisockfd, "Please enter Y or N.\n", 21);
+        return;
+    }
+
+    pthread_mutex_unlock(&transfer_mutex);
+    pthread_mutex_unlock(&clients_mutex);
+}
+
 /* send a message to everyone else in the same room */
 void broadcast(int fromfd, int room_number, const char *message)
 {
@@ -332,6 +832,7 @@ void disconnect_client(CLIENT *client)
     int room_number = client->room_number;
 
     pthread_mutex_lock(&clients_mutex); 
+    cancel_transfers_for_client(client);
 
     if(client->username[0] != '\0'){
         snprintf(leave_message, sizeof(leave_message), 
@@ -523,10 +1024,19 @@ void *handle_client(void *arg)
     /* keep receiving + broadcasting messages until the client disconnects */
     while (1) {
         n = receive_line(client->clisockfd, buffer, sizeof(buffer));
+        if (n <= 0) break;
 
-        if (n <= 0) {
-            break;
-        }
+    /* handle file tranfer requests seperately from caht messages */
+    if (strncmp(buffer, "[SEND] ", 7) == 0) {
+        handle_send_request(client, buffer);
+        continue;
+    }
+
+    /* handle file transfer acceptance or rejection */
+    if (strncmp(buffer, "[ACCEPT] ", 9) == 0) {
+        handle_transfer_response(client, buffer);
+        continue;
+    }
 
         char chat_message[BUFFER_SIZE + 100];
 
@@ -549,10 +1059,12 @@ void *handle_client(void *arg)
 int main(void)
 {
     int sockfd; 
+    int transfer_sockfd;
     int status; 
     int reuse = 1; 
 
     struct sockaddr_in serv_addr; 
+    struct sockaddr_in transfer_addr; 
 
     srand(time(NULL));
 
@@ -586,6 +1098,59 @@ int main(void)
         close(sockfd); 
         return 1; 
     }
+
+    /* create the file-transfer server socket */
+    transfer_sockfd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (transfer_sockfd < 0) {
+        perror("ERROR opening transfer socket");
+        close(sockfd);
+        return 1;
+    }
+
+    setsockopt(transfer_sockfd, SOL_SOCKET, SO_REUSEADDR,
+                &reuse, sizeof(reuse));
+    
+    memset(&transfer_addr, 0, sizeof(transfer_addr));
+    transfer_addr.sin_family = AF_INET;
+    transfer_addr.sin_addr.s_addr = INADDR_ANY;
+    transfer_addr.sin_port = htons(TRANSFER_PORT);
+
+    status = bind(transfer_sockfd, 
+                    (struct sockaddr *)&transfer_addr,
+                    sizeof(transfer_addr));
+    
+    if (status < 0) {
+        perror("ERROR binding transfer socket");
+        close(transfer_sockfd);
+        close(sockfd);
+        return 1;
+    }
+
+    status = listen(transfer_sockfd, MAX_CLIENTS);
+
+     if (status < 0) {
+        perror("ERROR listening on transfer socket");
+        close(transfer_sockfd);
+        close(sockfd);
+        return 1;
+    }
+
+    pthread_t transfer_tid;
+
+    int thread_status = pthread_create(&transfer_tid, NULL,
+                                        accept_transfer_connections,
+                                        &transfer_sockfd);
+
+    if (thread_status != 0) {
+        fprintf(stderr, "Error creating transfer thread: %s\n",
+                strerror(thread_status));
+        close(transfer_sockfd);
+        close(sockfd);
+        return 1;
+    }
+
+    pthread_detach(transfer_tid);
 
     printf("CHAT SERVER\n");
     printf("PORT %d\n", PORT_NUM); 

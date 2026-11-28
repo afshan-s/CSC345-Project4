@@ -9,10 +9,94 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <libssh/libssh.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #define PORT_NUM 5555
+#define TRANSFER_PORT 5556
 #define BUFFER_SIZE 512
 #define USERNAME_SIZE 50
+
+/* store info for a file transfer */
+typedef struct _TransferArgs {
+    ssh_session session;
+    ssh_channel channel;
+    char token[33];
+    char file_name[256];
+    int is_sender;
+    char host[256];
+    char ssh_user[USERNAME_SIZE + 1];
+    char password[256];
+} TransferArgs;
+
+/* open a separate SSH connection for file transfers */
+int open_transfer_channel(TransferArgs *args)
+{
+    args->session = ssh_new();
+
+    if (args->session == NULL) {
+        return -1;
+    }
+
+    ssh_options_set(args->session, SSH_OPTIONS_HOST, args->host);
+    ssh_options_set(args->session, SSH_OPTIONS_USER, args->ssh_user);
+
+    if (ssh_connect(args->session) != SSH_OK) {
+        ssh_free(args->session);
+        return -1;
+    }
+
+    if (ssh_session_is_known_server(args->session) != SSH_KNOWN_HOSTS_OK) {
+        ssh_disconnect(args->session);
+        ssh_free(args->session);
+        return -1;
+    }
+
+    int auth_result = ssh_userauth_password(
+        args->session, NULL, args->password);
+
+    memset(args->password, 0, sizeof(args->password));
+
+    if (auth_result != SSH_AUTH_SUCCESS) {
+        ssh_disconnect(args->session);
+        ssh_free(args->session);
+        return -1;
+    }
+
+    args->channel = ssh_channel_new(args->session);
+
+    if (args->channel == NULL) {
+        ssh_disconnect(args->session);
+        ssh_free(args->session);
+        return -1;
+    }
+
+    if (ssh_channel_open_forward(args->channel, "127.0.0.1",
+                                 TRANSFER_PORT, "127.0.0.1", 0) != SSH_OK) {
+        ssh_channel_free(args->channel);
+        ssh_disconnect(args->session);
+        ssh_free(args->session);
+        return -1;
+    }
+
+    return 0;
+}
+
+/* close a separate file-transfer SSH connection */
+void close_transfer_channel(TransferArgs *args)
+{
+    if (args->channel != NULL) {
+        ssh_channel_close(args->channel);
+        ssh_channel_free(args->channel);
+        args->channel = NULL;
+    }
+
+    if (args->session != NULL) {
+        ssh_disconnect(args->session);
+        ssh_free(args->session);
+        args->session = NULL;
+    }
+}
 
 /* recieve + send chat messages through the SSH channel */
 void handle_chat(ssh_channel channel)
@@ -102,6 +186,35 @@ int send_all(ssh_channel channel, const char *message, int length)
     }
 
     return 0;
+}
+
+/* receive all data through SSH channel */
+int receive_all(ssh_channel channel, char *buffer, int length)
+{
+    int total_received = 0;
+
+    while (total_received < length) {
+        int n = ssh_channel_read(channel, buffer + total_received,
+                                    length - total_received, 0);
+
+        if (n <= 0) {
+            return -1;
+        }
+
+        total_received += n;
+    }
+
+    return 0;
+}
+
+/* send the transfer tokens to the server */
+int send_transfer_token(ssh_channel channel, const char *token)
+{
+    char message[40];
+
+    snprintf(message, sizeof(message), "%s\n", token);
+
+    return send_all(channel, message, strlen(message));
 }
 
 /* read a response from the server one line at a time */
