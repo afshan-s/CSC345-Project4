@@ -692,12 +692,26 @@ void handle_send_request(CLIENT *sender, char *command)
 {
     char receiver_name[50];
     char file_name[256];
+    const char *args_start;
 
-    if (sscanf(command, "[SEND] %49s %255s",
-               receiver_name, file_name) != 2) {
+    if (strncmp(command, "[SEND] ", 7) == 0) {
+        args_start = command + 7;
+    }
+    else if (strncmp(command, "SEND ", 5) == 0) {
+        args_start = command + 5;
+    }
+    else {
+        args_start = "";
+    }
+
+    if (sscanf(args_start, "%49s %255s",
+                receiver_name, file_name) != 2) {
+
+
+
         send_all(sender->clisockfd,
                  "Invalid command. Use: [SEND] username filename\n",
-                 48);
+                 strlen("Invalid command. Use: [SEND] username filename\n"));
         return;
     }
 
@@ -715,7 +729,7 @@ void handle_send_request(CLIENT *sender, char *command)
         pthread_mutex_unlock(&clients_mutex);
         send_all(sender->clisockfd,
                  "File transfers are only allowed between other users in your room.\n",
-                 67);
+                 strlen("File transfers are only allowed between other users in your room.\n"));
         return;
     }
 
@@ -929,10 +943,14 @@ void *handle_client(void *arg)
         ROOM *current_room = room_head;
 
         while (current_room != NULL) {
+
+            int count = count_room_clients(current_room->room_number);
+
             snprintf(room_entry, sizeof(room_entry),
-                    "Room %d: %d people\n",
+                    "Room %d: %d %s\n",
                      current_room->room_number,
-                     count_room_clients(current_room->room_number));
+                     count,
+                     count == 1 ? "person" : "people");
 
             if (strlen(room_list) + strlen(room_entry) + 5 >= sizeof(room_list)) {
                 break;
@@ -1029,6 +1047,18 @@ void *handle_client(void *arg)
 
     pthread_mutex_lock(&clients_mutex); 
 
+    /* prevent duplicate usernames */
+    if (find_client_by_username(username) != NULL) {
+        pthread_mutex_unlock(&clients_mutex);
+
+        send_all(client->clisockfd,
+                "ERROR Username is already taken.\n",
+                strlen("ERROR Username is already taken.\n"));
+
+        disconnect_client(client);
+        return NULL;
+    }
+
     /* save the username entered by the client */
     strcpy(client->username, username);
 
@@ -1056,8 +1086,9 @@ void *handle_client(void *arg)
         n = receive_line(client->clisockfd, buffer, sizeof(buffer));
         if (n <= 0) break;
 
-    /* handle file tranfer requests seperately from caht messages */
-    if (strncmp(buffer, "[SEND] ", 7) == 0) {
+    /* handle file tranfer requests seperately from chat messages */
+    if (strncmp(buffer, "[SEND] ", 7) == 0 ||
+        strncmp(buffer, "SEND ", 5) == 0) {
         handle_send_request(client, buffer);
         continue;
     }

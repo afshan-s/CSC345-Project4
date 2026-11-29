@@ -822,9 +822,9 @@ int main(int argc, char *argv[])
             is_new_room = 1;
         }
 
-        strcat(room_request, "\n");
+        snprintf(response, sizeof(response), "%s\n", room_request);
 
-        if (send_all(channel, room_request, strlen(room_request)) < 0) {
+        if (send_all(channel, response, strlen(response)) < 0) {
             perror("ERROR sending room selection");
             close_ssh(channel, session);
             return 1;
